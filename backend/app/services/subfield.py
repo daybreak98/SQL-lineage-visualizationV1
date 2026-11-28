@@ -324,6 +324,8 @@ class Analysis:
         self.mappings = []
         self.generators = []
         self.on_query = None
+        self.on_statement = None
+        self.projection_occurrences = {}
         self.generator_outputs = {}
         self.tuple_overridden = False
         self.group_alias_gaps = set()
@@ -637,7 +639,12 @@ class Analysis:
             producer = {"statement": self.statement, "scope": self.scope_ids[src],
                         "slot": names.index(name) + 1}
             if any(all(mapping.get(k) == v for k, v in producer.items()) for mapping in self.mappings):
-                self.on_column_binding(node, scope, clause, {"kind": "PROJECTION", "producer": producer})
+                binding = {"kind": "PROJECTION", "producer": producer}
+                if self.on_query is not None:
+                    position = self.evidence(node)["position"]
+                    if position:
+                        self.projection_occurrences[(scope, id(node))] = (src, value.kind, binding, position)
+                self.on_column_binding(node, scope, clause, binding)
                 relay = self.union_relays.get((src, producer["slot"]))
                 direct_union = type(src.expression) is exp.Union
                 if (direct_union or relay) and (node.table or self.unqualified_union_column(
@@ -1904,6 +1911,8 @@ class Analysis:
                 )
         for index, statement, declaration_tokens in statements:
             self.statement = index
+            if self.on_statement is not None:
+                self.on_statement(index, statement, parsed)
             if (isinstance(statement, exp.Create) and statement.args.get("kind") == "FUNCTION"
                     and isinstance(statement.this, exp.Table) and statement.this.name.lower() == "json_tuple"):
                 self.tuple_overridden = True
@@ -2137,6 +2146,7 @@ class Analysis:
             self.unknown("NO_QUERY_SCOPE", query)
         scope_ids = {scope: f"{self.statement}:{idx}" for idx, scope in enumerate(scopes, 1)}
         self.scope_ids = scope_ids
+        self.projection_occurrences = {}
         self.union_readable_slots = set()
         self.union_occurrence_producers = {}
         self.direct_json_relations = {}
@@ -2226,8 +2236,14 @@ class Analysis:
                 self.no_json_projection = self.projection_only(query, scopes, allow_json=False)
 
 
-def analyze_subfields(sql: str, dialect: str = "spark", source_schemas: Mapping | None = None) -> dict:
+def analyze_subfields(sql: str, dialect: str = "spark", source_schemas: Mapping | None = None, *,
+                      observe_bound_query=None, observe_statement=None) -> dict:
     """Return SQL-level facts; complete caller declarations can rule out source columns."""
     if dialect not in {"spark", "hive"}:
         raise ValueError("dialect must be 'spark' or 'hive'")
-    return Analysis(sql, dialect, source_schemas).run()
+    analysis = Analysis(sql, dialect, source_schemas)
+    if observe_bound_query is not None:
+        analysis.on_query = lambda event: observe_bound_query(analysis, event)
+    if observe_statement is not None:
+        analysis.on_statement = lambda *args: observe_statement(analysis, *args)
+    return analysis.run()

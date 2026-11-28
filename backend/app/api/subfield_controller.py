@@ -54,10 +54,25 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
     reviewing = request.protected_outputs is not None or request.candidate_keys is not None
     key = fact_key(http_request, request.sql, request.dialect, schemas, analyze_subfields)
     result = read_facts(key)
+    write_scope = local_reads = None
     retained = result.pop("_two_step_v1", None) if result is not None else None
     if result is None:
         try:
-            result = analyze_subfields(request.sql, request.dialect, schemas)
+            hooks = {}
+            if (request.dialect == "spark" and http_request is not None
+                    and getattr(http_request.app.state, "etl_write_scope_enabled", False) is True):
+                if request.protected_outputs is None and not request.include_two_step_evidence:
+                    from app.services.etl_write_scope import WriteScope
+
+                    write_scope = WriteScope()
+                    hooks = {"observe_bound_query": write_scope.observe_query,
+                             "observe_statement": write_scope.observe_statement}
+                elif request.protected_outputs and request.candidate_keys:
+                    from app.services.etl_write_scope import SelectedRootReads
+
+                    local_reads = SelectedRootReads(request.protected_outputs)
+                    hooks = {"observe_bound_query": local_reads.observe}
+            result = analyze_subfields(request.sql, request.dialect, schemas, **hooks)
         except SourceSchemaConflict as exc:
             raise HTTPException(status_code=422, detail={
                 "code": "CONFLICTING_SOURCE_SCHEMAS", "relations": exc.relations,
@@ -97,4 +112,10 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
                     result["review"]["static_extraction_evidence"] = evidence
             except Exception:
                 logging.getLogger(__name__).debug("Optional two-step evidence unavailable", exc_info=True)
+    if local_reads is not None and result["coverage"]["parsed"] and not result["coverage"]["partial"]:
+        local_reads.publish(result, [item.model_dump() for item in request.candidate_keys])
+    if write_scope is not None:
+        block = write_scope.result(result["coverage"]["parsed"] and not result["coverage"]["partial"])
+        if block is not None:
+            result = {**result, "etl_write_scope": block}
     return result

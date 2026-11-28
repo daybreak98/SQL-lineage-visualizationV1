@@ -1,3 +1,5 @@
+import os
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
@@ -11,6 +13,7 @@ from app.db.sqlite import run_migrations
 from app.middleware.local_delivery import LocalDeliveryGuardMiddleware
 
 app = FastAPI(title="SQL Lineage Workbench", version="0.3.0-c09")
+app.state.etl_write_scope_enabled = os.environ.get("SUBFIELD_ETL_WRITE_SCOPE") == "1"
 
 run_migrations()
 

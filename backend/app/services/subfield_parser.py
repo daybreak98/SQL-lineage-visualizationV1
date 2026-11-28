@@ -64,7 +64,25 @@ def parse_with_json_path_positions(sql, dialect_name):
                     }
         return result
 
-    class PositionedParser(_null_position_parser(parser_type)):
+    def positioned_boolean(kind, value):
+        original = parser_type.PRIMARY_PARSERS[kind]
+
+        def parse(parser, token):
+            node = original(parser, token)
+            if token.token_type is kind and type(node) is exp.Boolean and node.this is value:
+                # Private span; do not change legacy evidence or rendered facts.
+                node.meta["boolean_token_position"] = {"start": token.start, "end": token.end + 1,
+                                                       "line": token.line, "column_end": token.col}
+            return node
+
+        return parse
+
+    null_parser = _null_position_parser(parser_type)
+
+    class PositionedParser(null_parser):
         FUNCTIONS = {**parser_type.FUNCTIONS, "GET_JSON_OBJECT": build}
+        PRIMARY_PARSERS = {**null_parser.PRIMARY_PARSERS,
+                           TokenType.TRUE: positioned_boolean(TokenType.TRUE, True),
+                           TokenType.FALSE: positioned_boolean(TokenType.FALSE, False)}
 
     return PositionedParser(dialect=dialect).parse(tokens, sql)
