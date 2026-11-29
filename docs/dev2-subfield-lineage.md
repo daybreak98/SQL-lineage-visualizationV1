@@ -72,6 +72,8 @@ Hive 和 Spark 的内置 `JSON_TUPLE` 也可返回一段以后再解析的文本
 
 Hive 中，`get_json_object(e.payload, '$.groups.id')` 也可能从数组元素中取 `id`。如果后续再解析并取第一个值，这个下标不一定等于原数组下标。路径 `$.groups[0].id` 可能影响最终结果，不能因为原 SQL 没写 `[0]` 就判可剪；没法确定具体对应关系时返回 `UNKNOWN`。
 
+数组也可能藏在更内层。若 SQL 先读取 `$.encoded`、再在其中读取 `$.groups.id`，请按键的实际存储形态传 `$.encoded.groups[0].id`（对象）或 `$.encoded::json.groups[0].id`（含 JSON 的字符串）。系统会保护可能供值的成员，并保留实际读取证据。
+
 **展开列没有出现在最终 SELECT。** 例如：
 
 ```sql
