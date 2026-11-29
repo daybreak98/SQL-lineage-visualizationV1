@@ -62,6 +62,24 @@ _OPERATIONAL_SETTINGS = frozenset("""
 """.split())
 
 
+# Apache Hive documents these as write-admission caps (not partition routing).
+_OPERATIONAL_HIVE_PARTITION_LIMITS = frozenset({
+    "hive.exec.max.dynamic.partitions",
+    "hive.exec.max.dynamic.partitions.pernode",
+})
+
+# Only documented vendor I/O settings at values observed in the job material.
+# Do not infer that other settings or values are harmless from their names.
+_OPERATIONAL_DFS_VALUES = {
+    "dfs.client.read.slow.switch.bandwith.threshold": "1048576",
+    "dfs.client.read.slow.switch.time.threshold": "10",
+    "dfs.client.write.slow.switch.bandwith.threshold": "1048576",
+    "dfs.client.write.slow.switch.time.threshold": "10",
+    "dfs.client.write.slow.avoid.retry.threshold": "5",
+}
+_OPERATIONAL_SPARK_FILE_COUNTS = frozenset({"10", "100", "200", "1000"})
+
+
 _WRITE_ROUTING_SETTINGS = frozenset({
     "hive.invalid.val.backup.partition.enable",
     "hive.invalid.val.backup.partition.name",
@@ -78,6 +96,12 @@ def _operational_setting(setting: re.Match, dialect: str) -> bool:
     if key in {"beacon.hook.schema.consistency.reject.enable", "hive.smart.router.failback.enable"}:
         # The disabled rejection/fallback hook does not add a SQL input.
         return value == "false"
+    if key in _OPERATIONAL_HIVE_PARTITION_LIMITS:
+        return bool(re.fullmatch(r"[0-9]{1,10}", value)) and 0 < int(value) <= 2_147_483_647
+    if key in _OPERATIONAL_DFS_VALUES:
+        return value == _OPERATIONAL_DFS_VALUES[key]
+    if key == "spark.kwai.maxpartitionfilescount":
+        return dialect == "spark" and value in _OPERATIONAL_SPARK_FILE_COUNTS
     return key in _OPERATIONAL_SETTINGS
 
 
