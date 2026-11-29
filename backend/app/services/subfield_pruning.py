@@ -95,11 +95,26 @@ def _crosses_reparse_boundary(candidate, observed):
     return False
 
 
-def _overlaps_hive_member_projection(candidate, carrier, *, reparsed_first_kind=None):
+def _overlaps_hive_member_projection(candidate, carrier, *, reparsed_first_kind=None, wildcard_result_gap=False):
+    wildcard = flattened = False
     for i, (physical, selector) in enumerate(zip(candidate, carrier)):
         if _component_matches(physical, selector):
+            if selector[0] == "any_element":
+                wildcard = True
+            elif selector[0] == "key" and wildcard:
+                flattened = True
+            elif selector[0] == "index" and flattened:
+                # The combined list has now supplied a single item. An
+                # ordinary fixed index below it belongs to that item again.
+                wildcard = flattened = False
             continue
-        if not i or physical[0] != "index" or selector[0] != "key":
+        implicit_member = i > 0 and physical[0] == "index" and selector[0] == "key"
+        # After a wildcard and named projection Hive appends singleton
+        # values and flattens list values. Its next output index can select
+        # either a different physical index or an original scalar/object.
+        reindexed = (flattened and selector[0] == "index" and
+                     (physical[0] in {"key", "index"} or (wildcard_result_gap and physical == JSON_REPARSE)))
+        if not (implicit_member or reindexed):
             return False
         # Hive can project this member out of each object in an array,
         # omitting missing values and flattening lists. A downstream index
@@ -129,14 +144,22 @@ def _reparse_segments(path):
 
 def _overlaps_hive_projection(candidate, read):
     observed = read["path"]
+    wildcard_result_gap = read.get("reason") == "wildcard_result_shape"
     if JSON_REPARSE not in observed:
-        return read.get("hive_member_lookup", False) and _overlaps_hive_member_projection(candidate, observed)
+        return read.get("hive_member_lookup", False) and _overlaps_hive_member_projection(
+            candidate, observed, wildcard_result_gap=wildcard_result_gap,
+        )
     candidate_boundaries = (i for i, component in enumerate(candidate) if component == JSON_REPARSE)
     physical_start = 0
     physical_end = next(candidate_boundaries, len(candidate))
     for carrier, next_kind in _reparse_segments(observed):
         physical = candidate[physical_start:physical_end]
-        if _overlaps_hive_member_projection(physical, carrier, reparsed_first_kind=next_kind):
+        # A wildcard gap kept the last selector segment but not the later
+        # reparse. A selected singleton can be the carrier at this boundary.
+        terminal_gap = wildcard_result_gap and next_kind is None
+        projection_input = (*physical, JSON_REPARSE) if terminal_gap and physical_end < len(candidate) else physical
+        if _overlaps_hive_member_projection(projection_input, carrier, reparsed_first_kind=next_kind,
+                                            wildcard_result_gap=terminal_gap):
             return True
         # Advance only across identical selectors in this representation.
         # An explicit candidate parse must align; an ordinary candidate may

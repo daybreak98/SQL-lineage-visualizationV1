@@ -575,7 +575,7 @@ def _normalize_bigint_cast(node, macros, function_bindings):
 
 
 _HIVE_LITERAL_MEMBER_PATH = re.compile(
-    r"\s*,\s*'\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[(?:[0-9]{1,9})\])+'\s*\)",
+    r"\s*,\s*'\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[(?:[0-9]{1,9}|\*)\])+'\s*\)",
     re.ASCII,
 )
 

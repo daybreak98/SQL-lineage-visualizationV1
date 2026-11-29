@@ -719,16 +719,17 @@ class _Walker:
                              if isinstance(field, exp.Literal) and field.is_string else ((), False))
         else:
             tokens, exact = _tokens(field)
-        if exact and path and any(kind == "any_element" for kind, _ in tokens):
+        wildcard = exact and any(kind == "any_element" for kind, _ in tokens)
+        if (exact and hive_member_lookup and (not path or wildcard)
+                and any(kind == "key" for kind, _ in tokens[1:]) and not _hive_lookup_selectors(evidence)):
+            # Keep the original lookup tag even when a wildcard obscures
+            # the later result shape. Never attach it to a different path.
+            evidence = _HiveMemberLookup(evidence, tokens)
+        if wildcard and path:
             # A wildcard can aggregate matches into a new JSON result. An
             # index into that result is not an index into the input array.
             self.value(value, scope, tokens, "gap", evidence, "wildcard_result_shape", alias_first)
         elif exact:
-            if (hive_member_lookup and not path and any(kind == "key" for kind, _ in tokens[1:])
-                    and not _hive_lookup_selectors(evidence)):
-                # Keep the tag through transparent aliases and opaque
-                # consumers, but never attach it to a different source path.
-                evidence = _HiveMemberLookup(evidence, tokens)
             # A downstream JSON path on a proven text extraction parses its
             # result again; it does not traverse the original JSON object.
             if path and json_text_result and mode in {_READ_WITHOUT_TEXT_PROOF, _GAP_WITHOUT_TEXT_PROOF}:
