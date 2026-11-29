@@ -1,4 +1,4 @@
-#repository-sql-editor .editor {
+:is(#repository-sql-editor, #repository-template-editor) .editor {
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -8,8 +8,8 @@
   overflow: hidden;
   background: white;
 }
-#repository-sql-editor .editor-body { flex: 0 0 auto; height: clamp(170px, 29vh, 280px); }
-#repository-sql-editor .panel-head, #repository-sql-editor .editor-foot {
+:is(#repository-sql-editor, #repository-template-editor) .editor-body { flex: 0 0 auto; height: clamp(170px, 29vh, 280px); }
+:is(#repository-sql-editor, #repository-template-editor) .panel-head, :is(#repository-sql-editor, #repository-template-editor) .editor-foot {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -18,4 +18,4 @@
   color: #4b6077;
   font-size: 11px;
 }
-#repository-sql-editor .badge { margin-inline-start: 6px; }
+:is(#repository-sql-editor, #repository-template-editor) .badge { margin-inline-start: 6px; }

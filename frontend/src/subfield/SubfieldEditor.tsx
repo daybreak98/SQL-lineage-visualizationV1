@@ -6,8 +6,9 @@ import type { Position } from './contract';
 import type { createSQLPositionIndex } from './sqlPositionIndex';
 import './repository-editor.css';
 
-export default function SubfieldEditor({ sql, setSql, dialect, busy, locate, run, positionIndex }: {
+export default function SubfieldEditor({ sql, setSql, dialect, busy, locate, run, positionIndex, readOnly = false }: {
   sql: string; setSql: (sql: string) => void; dialect: string; busy: boolean;
+  readOnly?: boolean;
   locate: Position | null; run: () => void;
   positionIndex: ReturnType<typeof createSQLPositionIndex> | null;
 }) {
@@ -19,15 +20,15 @@ export default function SubfieldEditor({ sql, setSql, dialect, busy, locate, run
   const onMount = useCallback((instance: editor.IStandaloneCodeEditor) => setActive(instance), []);
   useEffect(() => {
     if (!active) return;
-    active.updateOptions({ readOnly: busy, ariaLabel: 'SQL 原文' });
+    active.updateOptions({ readOnly: busy || readOnly, ariaLabel: readOnly ? '原模板 SQL（只读）' : 'SQL 原文' });
     const keyboard = active.onKeyDown(event => {
       if ((event.ctrlKey || event.metaKey) && event.browserEvent.key === 'Enter') {
         event.preventDefault();
-        if (!busy) runRef.current();
+        if (!busy && !readOnly) runRef.current();
       }
     });
     return () => keyboard.dispose();
-  }, [active, busy]);
+  }, [active, busy, readOnly]);
   useEffect(() => {
     if (!active) return;
     if (!locate) {

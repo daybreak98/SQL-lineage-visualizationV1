@@ -1,3 +1,4 @@
+import type { TemplateRenderContext } from '../subfield/templateOrigin';
 import type { BackendAnalysisResult, ConvertSqlResponse, FormatSqlResponse, MetadataImportResult, MetadataListResponse, MetadataPayload, MetadataUploadResponse } from '../types/lineage';
 
 function normalizeDialect(dialect: string) {
@@ -60,11 +61,17 @@ interface SubfieldAnalysisRequest {
   source_schemas?: Record<string, unknown>;
   protected_outputs?: { statement: number; scope: string; slot: number }[];
   include_two_step_evidence?: boolean;
+  template_render_context?: TemplateRenderContext;
   candidate_keys?: { source: string; column: string; keys: string[] }[];
 }
 
 export function analyzeSubfieldSql(payload: SubfieldAnalysisRequest) {
-  return request<unknown>('/api/sql/subfield-lineage', {
+  // The optional managed pilot requires the browser's real loopback connection and Host.
+  // Never take its destination or any task identity from a receipt or request input.
+  const port = import.meta.env.DEV ? import.meta.env.VITE_SUBFIELD_LOCAL_API_PORT : undefined;
+  const local = typeof port === 'string' && /^[1-9]\d{0,4}$/.test(port) && Number(port) <= 65535 &&
+    window.location.protocol === 'http:' && window.location.hostname === '127.0.0.1';
+  return request<unknown>(local ? `http://127.0.0.1:${port}/api/sql/subfield-lineage` : '/api/sql/subfield-lineage', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ ...payload, dialect: normalizeDialect(payload.dialect) }),

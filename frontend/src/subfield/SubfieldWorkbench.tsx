@@ -9,6 +9,7 @@ import { layeredGraphFacts } from './layered-graph.mjs';
 import { ReactGraph } from './ReactGraph';
 import { AnalysisReports, ReviewSummary } from './EvidenceReports';
 import EtlWriteScope from './EtlWriteScope';
+import { parseTemplateRenderContext, verifyTemplateOrigin, type TemplateOrigin, type TemplateRenderContext } from './templateOrigin';
 import { layeredSQL, twoJsonSQL } from './workbench.mjs';
 import archive from './archive-example.json';
 import coupon from './coupon-window-example.json';
@@ -183,6 +184,12 @@ function Evidence({ rows, index, ...options }: EvidenceOptions & { rows: RecordR
 export default function SubfieldWorkbench() {
   const fileInput = useRef<HTMLInputElement>(null);
   const renderedPicker = useRef(false);
+  const packageInput = useRef<HTMLInputElement>(null);
+  const templateGeneration = useRef(0);
+  const [templatePackage, setTemplatePackage] = useState<{ sql: string; context: TemplateRenderContext } | null>(null);
+  const [templateStatus, setTemplateStatus] = useState('');
+  const [templateOrigin, setTemplateOrigin] = useState<TemplateOrigin | null>(null);
+  const [originPosition, setOriginPosition] = useState<Position | null>(null);
   const [renderedDraft, setRenderedDraft] = useState(false);
   function openSqlFile(rendered: boolean) {
     renderedPicker.current = rendered;
@@ -221,7 +228,7 @@ export default function SubfieldWorkbench() {
   const [reviewSnapshot, setReviewSnapshot] = useState<EvidenceSnapshot | null>(null);
   const [downloadError, setDownloadError] = useState('');
   const [downloading, setDownloading] = useState(false);
-  const writing = useRef<number | null>(null);
+  const writing = useRef<{ revision: number; generation: number | null } | null>(null);
   const inspectorEvidence = useRef<HTMLDivElement>(null);
   const templateRequired = requiresTemplateRender(result);
   const physical = useMemo(() => result && !templateRequired ? physicalReadView(result) : null, [result, templateRequired]);
@@ -283,7 +290,36 @@ export default function SubfieldWorkbench() {
     setPendingSqlFile(null);
     setSqlFileStatus('');
   }
+  function clearTemplatePackage() {
+    templateGeneration.current++;
+    if (writing.current && writing.current.generation !== null) {
+      writing.current = null;
+      setDownloading(false); setDownloadError('');
+    }
+    setTemplatePackage(null); setTemplateStatus(''); setTemplateOrigin(null); setOriginPosition(null);
+  }
+  async function associateTemplate(file: File) {
+    clearTemplatePackage();
+    const generation = templateGeneration.current;
+    try {
+      if (file.size > 256 * 1024) throw new Error('回执包太大；仍可直接分析渲染 SQL。');
+      const bytes = await new Promise<ArrayBuffer>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => reader.result instanceof ArrayBuffer ? resolve(reader.result) : reject(new Error());
+        reader.onerror = reader.onabort = () => reject(new Error());
+        reader.readAsArrayBuffer(file);
+      });
+      if (generation !== templateGeneration.current) return;
+      const context = parseTemplateRenderContext(new TextDecoder('utf-8', { fatal: true }).decode(bytes), sql);
+      setTemplatePackage({ sql, context });
+      setTemplateStatus('已关联回执包；请重新分析，由服务端核验。');
+    } catch {
+      if (generation === templateGeneration.current) setTemplateStatus('无法关联此回执包；仍可直接分析渲染 SQL。');
+    }
+  }
   function reset() {
+    templateGeneration.current++;
+    setTemplateStatus(''); setTemplateOrigin(null); setOriginPosition(null);
     clearSqlFileSelection();
     revision.current++;
     receiptLocation.current = false;
@@ -307,16 +343,27 @@ export default function SubfieldWorkbench() {
     const issued = revision.current;
     try {
       const sourceSchemas = parseSourceSchemas(source);
-      const request: Request = { sql: input, dialect: mode, ...(sourceSchemas === undefined ? {} : { source_schemas: sourceSchemas }) };
+      const generation = templateGeneration.current;
+      const context = mode === 'spark' && templatePackage?.sql === input ? templatePackage.context : undefined;
+      const request: Request = { sql: input, dialect: mode,
+        ...(sourceSchemas === undefined ? {} : { source_schemas: sourceSchemas }),
+        ...(context ? { template_render_context: context } : {}) };
       const origin: EvidenceOrigin = selectedExample?.sql === input ? (selectedExample.excerpt
         ? declaredExcerpt(selectedExample.excerpt)
         : selectedExample.context ? { kind: 'CONSTRUCTED', context: selectedExample.context } : constructed) : adhoc;
       const captured = await requestSnapshot(request, origin);
       if (issued !== revision.current) return;
       const response = normalize(captured.rawResponse);
+      const verified = context && !requiresTemplateRender(response) ? await verifyTemplateOrigin(captured) : null;
+      if (issued !== revision.current) return;
+      if (generation === templateGeneration.current) {
+        setTemplateOrigin(verified);
+        if (context && !verified) setTemplateStatus('本次未核验可用的原模板位置；仍可查看渲染 SQL。');
+      }
       setPositionIndex(createSQLPositionIndex(input));
       setAnalysisSnapshot(captured);
-      setSubmitted(input); setResult(response); setEditorOpen(false);
+      const { template_render_receipt: _originReceipt, ...facts } = response as Result & { template_render_receipt?: unknown };
+      setSubmitted(input); setResult(facts); setEditorOpen(false);
       if (requiresTemplateRender(response)) return;
       setProtectedSlots(rootOutputs(response.mappings).map((_, index) => index));
       const branches = jsonBranches(pathTree(physicalReadView(response)));
@@ -329,7 +376,7 @@ export default function SubfieldWorkbench() {
     finally { pending.current = false; setBusy(false); }
   }
   function replaceSqlDraft(value: string) {
-    reset(); setExample(null); setRenderedDraft(false); setSql(value);
+    clearTemplatePackage(); reset(); setExample(null); setRenderedDraft(false); setSql(value);
   }
   function loadSqlFile(file: { name: string; text: string; rendered: boolean }) {
     replaceSqlDraft(file.text);
@@ -359,7 +406,7 @@ export default function SubfieldWorkbench() {
   }
   function loadExample(example: Example, run = false) {
     const mode = example.dialect === 'hive' ? 'hive' : 'spark';
-    reset(); setRenderedDraft(false); setSql(example.sql); setDialect(mode); setSchemas(''); setExample(example);
+    clearTemplatePackage(); reset(); setRenderedDraft(false); setSql(example.sql); setDialect(mode); setSchemas(''); setExample(example);
     if (run) void analyze(example.sql, mode, '', example);
   }
   function invalidateReview() {
@@ -386,7 +433,8 @@ export default function SubfieldWorkbench() {
     const issued = revision.current;
     try {
       const ports: Port[] = selectedOutputs.map(({ statement, scope, slot }) => ({ statement, scope, slot }));
-      const request: Request = { ...analysisSnapshot.request, protected_outputs: ports,
+      const { template_render_context: _context, ...baseRequest } = analysisSnapshot.request;
+      const request: Request = { ...baseRequest, protected_outputs: ports,
         ...(candidate ? { candidate_keys: [{ source: candidate.source, column: candidate.column, keys: [candidate.key] }] } : {}) };
       const captured = await requestSnapshot(request, analysisSnapshot.origin);
       if (issued !== revision.current) return;
@@ -438,17 +486,22 @@ export default function SubfieldWorkbench() {
     }
     void runReview({ source, column, key }, label);
   }
-  const downloadSnapshot = reviewSnapshot ?? analysisSnapshot;
+  const downloadSnapshot = reviewSnapshot ?? (analysisSnapshot?.request.template_render_context &&
+    analysisSnapshot.request.template_render_context !== templatePackage?.context ? null : analysisSnapshot);
   const downloadKey = reviewSnapshot?.request.candidate_keys?.[0];
   async function downloadEvidence() {
-    const issued = revision.current;
-    // A hash from an invalidated revision may still be running.
-    if (!downloadSnapshot || pending.current || writing.current === issued) return;
-    writing.current = issued; setDownloading(true); setDownloadError('');
+    if (!downloadSnapshot || pending.current) return;
+    const job = { revision: revision.current,
+      generation: downloadSnapshot.request.template_render_context ? templateGeneration.current : null };
+    const current = (entry: typeof job) => entry.revision === revision.current &&
+      (entry.generation === null || entry.generation === templateGeneration.current);
+    if (writing.current && current(writing.current)) return;
+    writing.current = job; setDownloading(true); setDownloadError('');
     try {
       const { buildEvidenceBundle } = await import('./evidenceBundle');
+      if (!current(job)) return;
       const bundle = await buildEvidenceBundle(downloadSnapshot);
-      if (issued !== revision.current) return;
+      if (!current(job)) return;
       const url = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2) + '\n'], { type: 'application/json' }));
       const link = document.createElement('a');
       link.href = url;
@@ -457,10 +510,12 @@ export default function SubfieldWorkbench() {
       try { link.click(); }
       finally { link.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000); }
     } catch (exception) {
-      if (issued === revision.current) setDownloadError(exception instanceof Error ? exception.message : '证据下载失败。');
+      if (current(job)) setDownloadError(exception instanceof Error ? exception.message : '证据下载失败。');
     } finally {
-      if (writing.current === issued) writing.current = null;
-      if (issued === revision.current) setDownloading(false);
+      if (writing.current === job) {
+        writing.current = null;
+        if (current(job)) setDownloading(false);
+      }
     }
   }
   const evidence = useMemo(() => picked ?? (selected && projection ? { title: pathLabel(selected), rows: [
@@ -540,7 +595,7 @@ export default function SubfieldWorkbench() {
                 if (file) void chooseSqlFile(file, rendered);
               }} />
             <button className="btn" type="button" disabled={busy} onClick={() => loadExample(examples[0], true)}>试用示例</button>
-            <label className="analysis-field">方言 <select className="select" value={dialect} disabled={busy} onChange={event => { reset(); setDialect(event.target.value as Dialect); }}>
+            <label className="analysis-field">方言 <select className="select" value={dialect} disabled={busy} onChange={event => { clearTemplatePackage(); reset(); setDialect(event.target.value as Dialect); }}>
             <option value="spark">Spark</option><option value="hive">Hive</option>
             </select></label>
           </div>
@@ -561,6 +616,17 @@ export default function SubfieldWorkbench() {
           </details>
         </div>
         {sqlFileStatus && <p role="status" className="j-scope">{sqlFileStatus}</p>}
+        {!!sql.trim() && dialect === 'spark' && !templateRequired && <div className="actions">
+          <button className="btn" type="button" disabled={busy} onClick={() => packageInput.current?.click()}>关联渲染回执包</button>
+          <input hidden ref={packageInput} type="file" aria-label="选择渲染回执包" accept=".json,application/json" disabled={busy}
+            onChange={event => {
+              const file = event.currentTarget.files?.[0];
+              event.currentTarget.value = '';
+              if (file) void associateTemplate(file);
+            }} />
+          {templatePackage && <button type="button" className="btn" onClick={clearTemplatePackage}>撤回渲染回执</button>}
+          {templateStatus && <p role="status" className="j-scope">{templateStatus}</p>}
+        </div>}
         {pendingSqlFile && <div className="actions">
           <p role="status">已选「{pendingSqlFile.name}」。打开会替换当前 SQL 草稿；尚未分析。</p>
           <button type="button" className="btn" disabled={busy} onClick={() => loadSqlFile(pendingSqlFile)}>替换当前 SQL 草稿</button>
@@ -568,6 +634,15 @@ export default function SubfieldWorkbench() {
         </div>}
         {error && <p id="error" role="alert">{error}</p>}
       </form>
+      {templateOrigin && originPosition && sql === submitted && <section id="repository-template-editor" className="j-task-summary" aria-label="原模板（只读）">
+        <div className="j-inline-note"><h2 className="j-task-heading">原模板（只读）</h2>
+          <button type="button" className="btn" onClick={() => setOriginPosition(null)}>关闭原模板</button>
+        </div>
+        <Suspense fallback={<p role="status">正在打开原模板…</p>}>
+          <Editor sql={templateOrigin.sql} setSql={() => {}} dialect="spark" busy={false} readOnly run={() => {}}
+            locate={originPosition} positionIndex={templateOrigin.index} />
+        </Suspense>
+      </section>}
       {analysisSnapshot && positionIndex && sql === submitted &&
         <EtlWriteScope receipt={analysisSnapshot.rawResponse} index={positionIndex} locate={locateEvidence} />}
       {templateRequired && <section className="j-task-summary" aria-labelledby="j-template-required">
@@ -579,7 +654,7 @@ export default function SubfieldWorkbench() {
       </section>}
       {result && !templateRequired && <section className="j-task-summary" aria-labelledby="j-task-heading" aria-busy={busy}>
         <h2 id="j-task-heading" className="j-task-heading">本次核查结论</h2>
-        {renderedDraft && <p className="j-scope">定位使用当前导入的渲染 SQL；未核验与原模板的对应关系。</p>}
+        {renderedDraft && !templateOrigin && <p className="j-scope">定位使用当前导入的渲染 SQL；未核验与原模板的对应关系。</p>}
         <p role="status">{analysisStatusText(result, task.observed.length > 0)}</p>
         {pathProof && <p role="status">所选输出：{pathProof}</p>}
         {unionDiagnostics.length > 0 && <p className="j-scope">集合类型转换未核验：{unionDiagnostics.length} 条路径诊断不计为物理读取。</p>}
@@ -735,6 +810,11 @@ export default function SubfieldWorkbench() {
                     }}>{outputLabel(output)}</button>)}</p> : <p className="j-path-destination">下游输出暂不能判断。</p>}
                     {readLocation ? <button type="button" className="btn" onClick={() => locateEvidence(readLocation.position, !!picked?.receiptTarget)}>{readLocation.kind === 'literal' ? '定位读取证据' : '定位读取调用'}</button>
                       : <p className="muted">没有可靠的读取位置。</p>}
+                    {templateOrigin?.anchors.filter(anchor => selected.uses.includes(anchor.row)).map(anchor =>
+                      <button key={anchor.useIndex} type="button" className="btn"
+                        onClick={() => { setEditorOpen(true); setOriginPosition({ ...anchor.path }); }}>
+                        查看原模板 · 读点 #{anchor.useIndex + 1}
+                      </button>)}
                   </>}
                 </div>
                 {selected && <button className="btn" id="clear-path" type="button" onClick={() => { setSelected(null); setPicked(null); }}>清除路径</button>}
@@ -812,7 +892,7 @@ export default function SubfieldWorkbench() {
                 <p>将下载：{reviewSnapshot ? <>{downloadKey
                   ? `键检查证据 · ${downloadKey.source} · ${downloadKey.column} · ${downloadKey.keys[0] === '' ? '空键（""）' : downloadKey.keys[0]} · 检查范围：`
                   : '剪枝评审证据 · 保护输出：'}{reviewSnapshot.request.protected_outputs?.map(port =>
-                  `${port.statement}/${port.scope}/${port.slot}`).join('、')}</> : '分析证据'}。含提交 SQL，仅保存到本机。</p>
+                  `${port.statement}/${port.scope}/${port.slot}`).join('、')}</> : '分析证据'}。含提交 SQL{downloadSnapshot.request.template_render_context && '及回执包原模板'}，仅保存到本机。</p>
                 {!reviewSnapshot && protectedSlots.length > 0 && <p className="muted">所选输出尚无当前评审包。</p>}
                 {downloadError && <p role="alert">{downloadError}</p>}
               </div>

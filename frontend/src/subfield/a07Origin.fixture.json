@@ -1,0 +1,229 @@
+{
+  "request": {
+    "sql": "\nSELECT get_json_object(p.packet,'$.open') AS chosen FROM synth.switch_books p\n",
+    "dialect": "spark",
+    "template_render_context": {
+      "receipt_id": "true",
+      "original_sql": "{% if opening %}\nSELECT get_json_object(p.packet,'$.open') AS chosen FROM synth.switch_books p\n{% else %}\nSELECT get_json_object(p.packet,'$.idle') AS chosen FROM synth.switch_books p\n{% endif %}",
+      "parameters": {
+        "opening": true
+      },
+      "mappings": [
+        {
+          "rendered": [
+            0,
+            79
+          ],
+          "original": [
+            16,
+            95
+          ]
+        }
+      ]
+    }
+  },
+  "body": {
+    "uses": [
+      {
+        "source": "synth.switch_books",
+        "column": "packet",
+        "path": "$.open",
+        "path_tokens": [
+          {
+            "kind": "key",
+            "value": "open"
+          }
+        ],
+        "role": "VALUE",
+        "clause": "SELECT",
+        "kind": "EXTRACT",
+        "statement": 1,
+        "position": {
+          "start": 8,
+          "end": 23,
+          "line": 2,
+          "column_end": 22
+        },
+        "expression": "GET_JSON_OBJECT(p.packet, '$.open')",
+        "named_source_binding": {
+          "kind": "SQL_NAMED_RELATION_COLUMN",
+          "scope": "1:1",
+          "column_position": {
+            "start": 26,
+            "end": 32,
+            "line": 2,
+            "column_end": 31
+          },
+          "qualifier_position": {
+            "start": 24,
+            "end": 25,
+            "line": 2,
+            "column_end": 24
+          },
+          "relation_instance": {
+            "statement": 1,
+            "declaration_scope": "1:1",
+            "name": "p",
+            "declaration_position": {
+              "start": 77,
+              "end": 78,
+              "line": 2,
+              "column_end": 77
+            },
+            "table_part_positions": [
+              {
+                "start": 58,
+                "end": 63,
+                "line": 2,
+                "column_end": 62
+              },
+              {
+                "start": 64,
+                "end": 76,
+                "line": 2,
+                "column_end": 75
+              }
+            ]
+          }
+        },
+        "json_path_position": {
+          "start": 33,
+          "end": 41,
+          "line": 2,
+          "column_end": 40
+        }
+      }
+    ],
+    "mappings": [
+      {
+        "scope": "1:1",
+        "root": true,
+        "target": null,
+        "slot": 1,
+        "output": "chosen",
+        "kind": "EXTRACT",
+        "generator_ports": [],
+        "inputs": [
+          {
+            "source": "synth.switch_books",
+            "column": "packet",
+            "path": "$.open",
+            "path_tokens": [
+              {
+                "kind": "key",
+                "value": "open"
+              }
+            ]
+          }
+        ],
+        "statement": 1,
+        "position": {
+          "start": 46,
+          "end": 52,
+          "line": 2,
+          "column_end": 51
+        },
+        "expression": "GET_JSON_OBJECT(p.packet, '$.open') AS chosen",
+        "direct_extract_read": {
+          "port": {
+            "statement": 1,
+            "scope": "1:1",
+            "slot": 1
+          },
+          "projection_count": 1,
+          "source": "synth.switch_books",
+          "column": "packet",
+          "path_tokens": [
+            {
+              "kind": "key",
+              "value": "open"
+            }
+          ],
+          "binding": "SQL_NAMED_RELATION_COLUMN",
+          "position": {
+            "start": 8,
+            "end": 23,
+            "line": 2,
+            "column_end": 22
+          },
+          "column_position": {
+            "start": 26,
+            "end": 32,
+            "line": 2,
+            "column_end": 31
+          }
+        }
+      }
+    ],
+    "unknowns": [],
+    "generators": [],
+    "opaque_call_arguments": [],
+    "windows": [],
+    "row_selections": [],
+    "coverage": {
+      "parsed": true,
+      "partial": false,
+      "recovered": 0,
+      "complete": false,
+      "analysis_status": "JSON_USE_OBSERVED",
+      "projection_slot_counts": {
+        "1:1": 1
+      },
+      "locally_reviewable_projection_only": true,
+      "fragment_supported": true,
+      "source_boundary": "SQL_NAMED_RELATIONS",
+      "catalog_verified": false,
+      "engine_semantics_verified": false,
+      "source_schema_binding": {
+        "basis": "CALLER_DECLARATION",
+        "applied": {},
+        "ignored": {},
+        "not_applied": []
+      },
+      "dialect": "spark",
+      "sqlglot": "30.31.0",
+      "sql_sha256": "0ce63d8926f3badced9a55382497a15da6773c9f386bd302551c40876650bd88"
+    },
+    "template_render_receipt": {
+      "version": 1,
+      "status": "ORIGIN_MAP_VERIFIED",
+      "scope": "COORDINATES_ONLY",
+      "receipt_id": "true",
+      "provider": "author-fixture",
+      "original_sql_sha256": "507f8589d9475d093ed1f6ecfcdc2f4fcdcc46220cec93528cbc8ac75377848c",
+      "rendered_sql_sha256": "0ce63d8926f3badced9a55382497a15da6773c9f386bd302551c40876650bd88",
+      "map_sha256": "cfcdfbd69076714461e3e03faad061097268ab564aa483309f93d699c85dcc87",
+      "parameter": "opening",
+      "branch_value": true,
+      "anchors": [
+        {
+          "use_index": 0,
+          "call": {
+            "rendered": {
+              "start": 8,
+              "end": 23
+            },
+            "original": {
+              "start": 24,
+              "end": 39
+            }
+          },
+          "path": {
+            "rendered": {
+              "start": 33,
+              "end": 41
+            },
+            "original": {
+              "start": 49,
+              "end": 57
+            }
+          }
+        }
+      ],
+      "rowset_verified": false,
+      "pruning_authorized": false
+    }
+  },
+  "http": 200,
+  "main_parses": 1
+}

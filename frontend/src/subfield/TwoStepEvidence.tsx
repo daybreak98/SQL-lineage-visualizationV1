@@ -116,7 +116,8 @@ export function TwoStepEvidence({ snapshot, output, mapping, index, locate, clea
     setState({ status: 'loading' });
     const { statement, scope, slot } = output;
     try {
-      const raw = await analyzeSubfieldSql({ ...snapshot.request,
+      const { template_render_context: _context, ...request } = snapshot.request;
+      const raw = await analyzeSubfieldSql({ ...request,
         protected_outputs: [{ statement, scope, slot }], include_two_step_evidence: true });
       const proof = active.current ? await readProof(raw, snapshot, output, mapping, index) : null;
       if (active.current) setState(proof ? { status: 'ready', proof } : { status: 'unavailable' });
