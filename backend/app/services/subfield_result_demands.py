@@ -20,6 +20,14 @@ from app.services.subfield_branch_guards import (
 
 
 JSON_REPARSE = ("parse", "json")
+_READ_WITHOUT_TEXT_PROOF = "read_without_text_proof"
+_GAP_WITHOUT_TEXT_PROOF = "gap_without_text_proof"
+
+
+def _without_text_proof(mode):
+    # Only new reparse evidence depends on this flag; preserve the existing
+    # direct path/column reads and existing gaps across coercion.
+    return _READ_WITHOUT_TEXT_PROOF if mode in {"read", _READ_WITHOUT_TEXT_PROOF} else _GAP_WITHOUT_TEXT_PROOF
 
 
 def _name(x):
@@ -225,7 +233,31 @@ class _Walker:
             if not exact:
                 reason = ("unresolved_source_namespace" if DYNAMIC_NAMESPACE in relation.meta
                           else "unqualified_source")
-            self.note(path, evidence, reason, not exact or mode != "read")
+            self.note(path, evidence, reason, not exact or mode not in {"read", _READ_WITHOUT_TEXT_PROOF})
+
+    @staticmethod
+    def _is_plain_text_value(node):
+        node = plain(node)
+        return (node is None or isinstance(node, exp.Null)
+                or isinstance(node, exp.Literal) and node.meta.get("pruning_plain_text_literal")
+                or isinstance(node, exp.JSONExtractScalar) and node.meta.get("pruning_json_text_extraction"))
+
+    def _set_slot_is_text(self, branches, slot):
+        for branch in branches:
+            if not isinstance(branch.expression, exp.Select):
+                return False
+            projections = branch.expression.selects
+            if any(p.is_star for p in projections):
+                return False
+            if isinstance(slot, str):
+                matches = [p for name, p in zip(self.names(branch), projections) if name == slot]
+            elif isinstance(slot, int) and 0 <= slot < len(projections):
+                matches = [projections[slot]]
+            else:
+                return False
+            if len(matches) != 1 or not self._is_plain_text_value(matches[0]):
+                return False
+        return True
 
     def select(self, scope, slot=None, path=(), mode="read", evidence=None, reason="final_projection"):
         key = id(scope), slot, path, mode, reason
@@ -248,6 +280,8 @@ class _Walker:
                 slot, mode = None, "gap"
             if query.args.get("by_name") and slot is not None:
                 slot = self.names(scope)[slot] if isinstance(slot, int) and 0 <= slot < len(self.names(scope)) else None
+            if path and not self._set_slot_is_text(branches, slot):
+                mode = _without_text_proof(mode)
             for branch in branches:
                 self.select(branch, slot, path, mode, evidence, reason)
             return
@@ -540,6 +574,9 @@ class _Walker:
         elif exact:
             # A downstream JSON path on a proven text extraction parses its
             # result again; it does not traverse the original JSON object.
+            if path and json_text_result and mode in {_READ_WITHOUT_TEXT_PROOF, _GAP_WITHOUT_TEXT_PROOF}:
+                self.value(value, scope, tokens, "gap", evidence, "json_text_coercion", alias_first)
+                return
             boundary = (JSON_REPARSE,) if path and json_text_result else ()
             self.value(value, scope, tokens + boundary + path, mode, evidence, reason, alias_first)
         else:
@@ -679,12 +716,18 @@ class _Walker:
             # Simple CASE operands and default arms keep existing behavior.
             self.value(node.this, scope, (), mode, evidence, reason, alias_first)
             searched = node.this is None
-            for branch in node.args.get("ifs") or ():
+            arms = node.args.get("ifs") or ()
+            default = node.args.get("default")
+            value_mode = mode
+            if path and not all(self._is_plain_text_value(part) for part in
+                                [*(arm.args.get("true") for arm in arms), default]):
+                value_mode = _without_text_proof(mode)
+            for branch in arms:
                 self.value(branch.this, scope, (), mode, evidence, reason, alias_first,
                            infer_guards=searched and not path)
-                self.value(branch.args.get("true"), scope, path, mode, evidence, reason, alias_first,
-                           guards=guards_in(branch.this) if searched and not path else ())
-            self.value(node.args.get("default"), scope, path, mode, evidence, reason, alias_first)
+                self.value(branch.args.get("true"), scope, path, value_mode, evidence, reason,
+                           alias_first, guards=guards_in(branch.this) if searched and not path else ())
+            self.value(default, scope, path, value_mode, evidence, reason, alias_first)
         elif isinstance(node, exp.Window):
             for child in node.iter_expressions():
                 self.value(child, scope, (), mode, evidence, reason, alias_first)

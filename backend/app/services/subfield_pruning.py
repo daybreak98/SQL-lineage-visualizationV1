@@ -81,12 +81,17 @@ def _interferes(candidate, observed):
     return True
 
 
+def _without_reparse(path):
+    return tuple(component for component in path if component != JSON_REPARSE)
+
+
 def _crosses_reparse_boundary(candidate, observed):
-    # A native object navigation and a parse of text under the same prefix
-    # may refer to the same data. A shape mismatch is not proof of disjointness.
+    # A different representation can still access the same property. Compare
+    # the selectors (including index shift), not just the shared carrier.
     for left, right in zip(candidate, observed):
         if not _component_matches(left, right):
-            return JSON_REPARSE in (left, right)
+            return (JSON_REPARSE in (left, right)
+                    and _interferes(_without_reparse(candidate), _without_reparse(observed)))
     return False
 
 
@@ -126,7 +131,7 @@ def _candidate_decision(path, demands, parsed):
         # reparsed read if its carrier is a native object, without publishing
         # that flattened spelling as the engine's read or an automatic item.
         overlaps = [r for r in demands["reads"] if JSON_REPARSE in r["path"]
-                    and _interferes(candidate, tuple(p for p in r["path"] if p != JSON_REPARSE))]
+                    and _interferes(candidate, _without_reparse(r["path"]))]
         if overlaps:
             return "KEEP", "普通路径可能对应再次解析后读取的成员，不能确认可剪。", overlaps
     uncertain_shape = [r for r in demands["reads"] if _crosses_reparse_boundary(candidate, r["path"])]

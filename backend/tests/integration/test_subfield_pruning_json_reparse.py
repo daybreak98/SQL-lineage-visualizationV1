@@ -102,3 +102,47 @@ def test_explicit_function_override_cannot_create_verified_reparse_evidence():
     entries = _analyze(sql, [_TYPED])
     assert entries[_TYPED]["status"] == "UNKNOWN"
     assert all(e["path"] != _TYPED for e in entries[_TYPED]["evidence"])
+
+
+@pytest.mark.parametrize("sql", [
+    ("SELECT get_json_object(CASE WHEN t.flag THEN get_json_object(t.payload,'$.nested') "
+     "ELSE 1 END,'$.k') FROM db.events t"),
+    ("SELECT get_json_object(CASE WHEN t.flag THEN get_json_object(t.payload,'$.nested') "
+     "ELSE \"maybe_identifier\" END,'$.k') FROM db.events t"),
+    ("WITH x AS (SELECT get_json_object(t.payload,'$.nested') p FROM db.events t UNION ALL "
+     "SELECT 1) SELECT get_json_object(p,'$.k') FROM x"),
+])
+def test_unverified_common_type_conversion_does_not_publish_reparse_evidence(sql):
+    assert _TYPED not in _analyze(sql)
+    entries = _analyze(sql, [_TYPED, "$.nested::json.other", "$.separate"])
+    assert _statuses(entries) == {
+        _TYPED: "UNKNOWN", "$.nested::json.other": "UNKNOWN", "$.separate": "PRUNE",
+    }
+    assert entries[_TYPED]["evidence"][0]["path"] == "$.nested"
+
+
+@pytest.mark.parametrize("sql", [
+    ("SELECT get_json_object(CASE WHEN t.flag THEN get_json_object(t.payload,'$.nested') "
+     "ELSE '{}' END,'$.k') FROM db.events t"),
+    ("WITH x AS (SELECT get_json_object(t.payload,'$.nested') p FROM db.events t UNION ALL "
+     "SELECT '{}') SELECT get_json_object(p,'$.k') FROM x"),
+    ("WITH x AS (SELECT get_json_object(t.payload,'$.nested') p FROM db.events t UNION ALL "
+     "SELECT get_json_object(u.other,'$.nested') p FROM db.more u) "
+     "SELECT get_json_object(p,'$.k') FROM x"),
+])
+def test_verified_text_branches_preserve_reparse_evidence(sql):
+    entries = _analyze(sql, [_TYPED, "$.separate"])
+    assert _statuses(entries) == {_TYPED: "KEEP", "$.separate": "PRUNE"}
+    assert entries[_TYPED]["evidence"][0]["path"] == _TYPED
+
+
+def test_sibling_fields_remain_disjoint_across_representation_boundaries():
+    assert _statuses(_analyze(_NESTED, ["$.nested.other"])) == {"$.nested.other": "PRUNE"}
+    assert _statuses(_analyze(_DIRECT, ["$.nested::json.other"])) == {"$.nested::json.other": "PRUNE"}
+
+
+def test_array_index_shift_still_overlaps_when_only_the_candidate_has_a_parse_hop():
+    sql = _DIRECT.replace("nested.k", "nested.a[1]")
+    entries = _analyze(sql, ["$.nested::json.a[0]", "$.nested::json.a[2]"])
+    assert _statuses(entries) == {"$.nested::json.a[0]": "UNKNOWN", "$.nested::json.a[2]": "PRUNE"}
+    assert entries["$.nested::json.a[0]"]["evidence"][0]["path"] == "$.nested.a[1]"

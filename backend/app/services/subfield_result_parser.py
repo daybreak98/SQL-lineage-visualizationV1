@@ -510,14 +510,21 @@ def _normalize_bigint_cast(node, macros, function_bindings):
             call.replace(cast)
 
 
-def _mark_json_text_extractions(node, sql):
-    for call in node.find_all(exp.JSONExtractScalar):
-        start, end = call.meta.get("start"), call.meta.get("end")
-        if (start is not None and end is not None
-                and sql[start:end + 1].lower() == "get_json_object"
-                and not isinstance(call.parent, exp.Dot)
-                and set(call.args) == {"this", "expression"}):
-            call.meta["pruning_json_text_extraction"] = True
+def _mark_json_text_values(node, sql):
+    for value in node.find_all(exp.JSONExtractScalar, exp.Literal):
+        start, end = value.meta.get("start"), value.meta.get("end")
+        if start is None or end is None:
+            continue
+        raw = sql[start:end + 1]
+        if isinstance(value, exp.Literal):
+            # A double-quoted token can be an identifier in Spark. A
+            # templated value does not certify a stable branch type either.
+            if (value.is_string and raw == "'" + value.this + "'"
+                    and not any(c in value.this for c in ("'", "\\", "\r", "\n", "${", "{{", "{%"))):
+                value.meta["pruning_plain_text_literal"] = True
+        elif (raw.lower() == "get_json_object" and not isinstance(value.parent, exp.Dot)
+                and set(value.args) == {"this", "expression"}):
+            value.meta["pruning_json_text_extraction"] = True
 
 
 def _mark_template_references(node):
@@ -818,7 +825,7 @@ def parse_result_statements(
             if supported:
                 if (dialect.lower() in {"hive", "spark"} and not unresolved_function_ddl
                         and "get_json_object" not in macros and "get_json_object" not in function_bindings):
-                    _mark_json_text_extractions(node, sql)
+                    _mark_json_text_values(node, sql)
                 if spark and not unresolved_function_ddl and not any(
                     name in macros or name in function_bindings for name in ("to_json", "named_struct")
                 ):
