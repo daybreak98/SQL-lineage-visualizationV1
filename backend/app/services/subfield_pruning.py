@@ -95,6 +95,31 @@ def _crosses_reparse_boundary(candidate, observed):
     return False
 
 
+def _overlaps_hive_reparsed_projection(candidate, observed):
+    if JSON_REPARSE not in observed:
+        return False
+    boundary = observed.index(JSON_REPARSE)
+    carrier = observed[:boundary]
+    for i, (physical, selector) in enumerate(zip(candidate, carrier)):
+        if _component_matches(physical, selector):
+            continue
+        if not i or physical[0] != "index" or selector[0] != "key":
+            return False
+        # Hive can project this member out of each object in an array,
+        # omitting missing values and flattening lists. A downstream index
+        # in the reparsed result is not an index of the original members.
+        carrier_suffix = carrier[i:]
+        if (len(observed) > boundary + 1 and observed[boundary + 1][0] == "key"
+                and not any(kind in {"index", "any_element"} for kind, _ in carrier_suffix)):
+            # Without an intervening array selection the implicit projection
+            # is still an array; the outer named-root lookup cannot read it.
+            return False
+        original_keys = (value for kind, value in candidate[i:] if kind == "key")
+        projected_keys = (value for kind, value in carrier_suffix if kind == "key")
+        return all(a == b for a, b in zip(original_keys, projected_keys))
+    return False
+
+
 def _same_name(left, right):
     if not isinstance(left, str) or not isinstance(right, str):
         return False
@@ -119,7 +144,7 @@ def _has_inventory(inventories, source, column):
 _INCOMPLETE_REASON = "没有完整追清最终结果的来源，不能确认可剪。"
 
 
-def _candidate_decision(path, demands, parsed, *, incomplete_reason=_INCOMPLETE_REASON):
+def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=_INCOMPLETE_REASON):
     candidate = decode_candidate(path)
     if candidate is None:
         return "UNKNOWN", "无法识别这条 JSON 路径，请使用具体的键名或数组下标。", []
@@ -144,6 +169,11 @@ def _candidate_decision(path, demands, parsed, *, incomplete_reason=_INCOMPLETE_
             or _crosses_reparse_boundary(candidate, r["path"])]
     if gaps:
         return "UNKNOWN", "这个路径可能被尚未解析清楚的 SQL 或函数使用，不能确认可剪。", gaps
+    if hive:
+        projected = [r for r in (*demands["reads"], *demands["gaps"])
+                     if _overlaps_hive_reparsed_projection(candidate, r["path"])]
+        if projected:
+            return "UNKNOWN", "该路径可能为 Hive 数组的隐式成员投影提供值，无法确认可剪。", projected
     if not parsed or not demands["complete"]:
         return "UNKNOWN", incomplete_reason, []
     return "PRUNE", "沿最终结果往回追，没有发现该路径会影响返回值或返回的记录。", []
@@ -164,6 +194,7 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
         locations = "；".join(f"第 {line} 行 {key}" for line, key in unresolved_settings)
         incomplete_reason = f"没有完整追清最终结果的来源。其中，以下 SET 配置对剪枝的影响无法核实：{locations}。不能确认可剪。"
     rows, summaries = [], []
+    hive = dialect.lower() == "hive"
     for target in targets:
         source, column = target["source"], target["column"]
         demands = collect_result_demands(parsed_statements, source, column, source_schemas=schemas)
@@ -186,7 +217,7 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
                           "note": None if has_inventory else "只检查了从 SQL 查到的键；没有 JSON 键清单可核对。"})
         for path in candidates:
             status, reason, evidence = _candidate_decision(
-                path, demands, complete, incomplete_reason=incomplete_reason,
+                path, demands, complete, hive=hive, incomplete_reason=incomplete_reason,
             )
             rows.append({"source": source, "column": column, "path": path, "status": status,
                          "reason": reason, "evidence": [_detail(r) for r in evidence[:5]]})

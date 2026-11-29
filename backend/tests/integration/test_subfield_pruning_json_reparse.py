@@ -146,3 +146,27 @@ def test_array_index_shift_still_overlaps_when_only_the_candidate_has_a_parse_ho
     entries = _analyze(sql, ["$.nested::json.a[0]", "$.nested::json.a[2]"])
     assert _statuses(entries) == {"$.nested::json.a[0]": "UNKNOWN", "$.nested::json.a[2]": "PRUNE"}
     assert entries["$.nested::json.a[0]"]["evidence"][0]["path"] == "$.nested.a[1]"
+
+
+def test_hive_implicit_projection_can_supply_the_reparsed_array_member():
+    # Hive 3.1.3 UDFJson: {"groups":[{"id":{"key":1},"peer":2}]}
+    # yields 1 below, deleting groups[0].id yields NULL; deleting peer
+    # still yields 1. The output index is not an original physical index.
+    sql = ("SELECT get_json_object(get_json_object(e.payload,'$.groups.id'),'$[0].key') "
+           "FROM db.events e")
+    affected, sibling, unrelated = "$.groups[0].id", "$.groups[0].peer", "$.outside"
+    paths = [affected, sibling, unrelated]
+    hive = _analyze(sql, paths, dialect="hive")
+    assert _statuses(hive) == {affected: "UNKNOWN", sibling: "PRUNE", unrelated: "PRUNE"}
+    assert hive[affected]["evidence"][0]["path"] == "$.groups.id::json[0].key"
+    assert _statuses(_analyze(sql, paths, dialect="spark")) == dict.fromkeys(paths, "PRUNE")
+
+
+def test_hive_earlier_physical_elements_can_shift_the_reparsed_index_through_cte():
+    sql = ("WITH picked AS (SELECT get_json_object(e.payload,'$.groups.id') AS carrier FROM db.events e) "
+           "SELECT get_json_object(p.carrier,'$[1].key') FROM picked p")
+    paths = ["$.groups[0]", "$.groups[0].id", "$.groups[0].peer", "$.outside"]
+    assert _statuses(_analyze(sql, paths, dialect="hive")) == {
+        "$.groups[0]": "UNKNOWN", "$.groups[0].id": "UNKNOWN",
+        "$.groups[0].peer": "PRUNE", "$.outside": "PRUNE",
+    }
