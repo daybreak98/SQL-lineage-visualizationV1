@@ -183,7 +183,9 @@ def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=
     candidate = decode_candidate(path)
     if candidate is None:
         return "UNKNOWN", "无法识别这条 JSON 路径，请使用具体的键名或数组下标。", []
-    reads = [r for r in demands["reads"] if _interferes(candidate, r["path"])]
+    presence = [r for r in demands["reads"] if candidate and r.get("root_null_test")]
+    reads = [r for r in demands["reads"] if _interferes(candidate, r["path"])
+             and not (candidate and r.get("root_null_test"))]
     if reads:
         reason = ("最终结果或决定结果的条件读取了整段 JSON，不能只保留其中几个键。"
                   if any(not r["path"] for r in reads)
@@ -211,6 +213,8 @@ def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=
             return "UNKNOWN", "该路径可能为 Hive 数组的隐式成员投影提供值，无法确认可剪。", projected
     if not parsed or not demands["complete"]:
         return "UNKNOWN", incomplete_reason, []
+    if presence:
+        return "PRUNE", "SQL 会检查这列是否为 NULL，但不用这个键。只删键并保留外层 JSON，不影响结果。", presence
     return "PRUNE", "沿最终结果往回追，没有发现该路径会影响返回值或返回的记录。", []
 
 

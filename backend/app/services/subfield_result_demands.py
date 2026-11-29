@@ -23,6 +23,7 @@ from app.services.subfield_branch_guards import (
 JSON_REPARSE = ("parse", "json")
 _READ_WITHOUT_TEXT_PROOF = "read_without_text_proof"
 _GAP_WITHOUT_TEXT_PROOF = "gap_without_text_proof"
+_ROOT_NULL_TEST = "root_null_test"
 
 
 def _without_text_proof(mode):
@@ -158,7 +159,7 @@ class _Walker:
         self.selected, self.uncertain_scopes = {}, set()
         self.direct_result_scopes = set()
 
-    def note(self, path, node, reason, gap=False):
+    def note(self, path, node, reason, gap=False, *, root_null_test=False):
         direct_hive_lookup = bool(path and path == _hive_lookup_selectors(node))
         if isinstance(node, _HiveMemberLookup):
             node = node.anchor
@@ -167,6 +168,8 @@ class _Walker:
         row = dict(path=path, line=line, reason=reason)
         if direct_hive_lookup:
             row["hive_member_lookup"] = True
+        if root_null_test and not path and not gap:
+            row["root_null_test"] = True
         if row not in evidence:
             evidence.append(row)
 
@@ -249,7 +252,8 @@ class _Walker:
             if not exact:
                 reason = ("unresolved_source_namespace" if DYNAMIC_NAMESPACE in relation.meta
                           else "unqualified_source")
-            self.note(path, evidence, reason, not exact or mode not in {"read", _READ_WITHOUT_TEXT_PROOF})
+            gap = not exact or mode not in {"read", _READ_WITHOUT_TEXT_PROOF, _ROOT_NULL_TEST}
+            self.note(path, evidence, reason, gap, root_null_test=mode == _ROOT_NULL_TEST)
 
     @staticmethod
     def _is_plain_text_value(node):
@@ -276,6 +280,8 @@ class _Walker:
         return True
 
     def select(self, scope, slot=None, path=(), mode="read", evidence=None, reason="final_projection"):
+        if mode == _ROOT_NULL_TEST and (slot is None or path or not isinstance(scope.expression, exp.Select)):
+            mode = "read"
         key = id(scope), slot, path, mode, reason, _hive_lookup_selectors(evidence)
         if key in self.slots_seen:
             return
@@ -544,6 +550,9 @@ class _Walker:
         return True
 
     def rows(self, scope, mode="read"):
+        # A downstream null test does not weaken independent row controls.
+        if mode == _ROOT_NULL_TEST:
+            mode = "read"
         key = id(scope), mode
         if key in self.rows_seen:
             return
@@ -718,6 +727,10 @@ class _Walker:
               guards=(), infer_guards=False):
         if node is None:
             return
+        if mode == _ROOT_NULL_TEST and not isinstance(node, (exp.Column, exp.Alias, exp.Paren)):
+            # Only a forwarded column keeps raw SQL nullness. A cast, JSON
+            # extraction, or other expression can depend on its actual value.
+            mode = "read"
         key = (id(node), id(scope), path, mode, reason, alias_first, guards, infer_guards,
                _hive_lookup_selectors(evidence))
         if key in self.values_seen:
@@ -728,6 +741,9 @@ class _Walker:
         elif isinstance(node, exp.Column):
             if path or not self._guarded_column(node, scope, mode, evidence, reason, guards):
                 self.col(node, scope, path, mode, evidence, reason, alias_first)
+        elif (mode == "read" and not path and isinstance(node, exp.Is) and isinstance(node.expression, exp.Null)
+              and isinstance(column := plain(node.this), exp.Column) and not column.is_star):
+            self.value(column, scope, (), _ROOT_NULL_TEST, evidence or node, reason, alias_first, guards)
         elif isinstance(node, exp.And) and not path and (guards or infer_guards):
             terms = tuple(conjunction(node))
             conditions = [literal_guard(term) if infer_guards else None for term in terms]
