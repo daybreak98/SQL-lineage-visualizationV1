@@ -311,6 +311,79 @@ class _Walker:
                 if self.can_bind(relation, name) is not False:
                     self.relation(relation, name, (), "gap", evidence or node, "unresolved_result_column")
 
+    def lateral_prefix(self, scope):
+        """Use the FROM order, not SQLGlot's partial lateral_sources snapshot."""
+        owner = scope.parent
+        if owner is not None and isinstance(owner.expression, exp.Select) and id(owner) in self.selected:
+            query = owner.expression
+            from_ = query.args.get("from_")
+            roots = ([from_.this] if from_ is not None else []) + [
+                join.this for join in query.args.get("joins") or ()
+            ] + list(query.args.get("laterals") or ())
+            stack = list(reversed(roots))
+            seen = set()
+            while stack:
+                relation = stack.pop()
+                if relation is scope.expression:
+                    return [self.links.get(id(source), source) for node, source
+                            in self.selected[id(owner)].values() if id(node) in seen], True
+                seen.add(id(relation))
+                children = []
+                if isinstance(relation, exp.Subquery):
+                    inner = relation.this
+                    if isinstance(inner, exp.Subquery) or not isinstance(inner, exp.Query):
+                        # Keep walking through nested parentheses on a join
+                        # group, including each wrapper's own attached joins.
+                        children.append(inner)
+                    else:
+                        # SQLGlot may index the derived table by its inner
+                        # query node. Its private FROM sources stay hidden.
+                        seen.add(id(inner))
+                children.extend(join.this for join in relation.args.get("joins") or ())
+                stack.extend(reversed(children))
+        # Some unsupported FROM layouts have no provable syntactic prefix.
+        # Retain solely path-local uncertainty for their feasible bindings.
+        possible = list(self.sources(scope).values())
+        if owner is not None:
+            possible.extend(self.sources(owner).values())
+        return list({id(relation): relation for relation in possible if relation is not scope}.values()), False
+
+    def unqualified_bindings(self, scope, name):
+        """Collect viable bindings up to the first scope that owns the column."""
+        has_nearer_bindings = False
+        candidates = []
+        correlated_overlap = False
+        while scope is not None:
+            lateral_scope = isinstance(scope.expression, exp.Lateral)
+            visible, certain_order = (self.lateral_prefix(scope) if lateral_scope
+                                      else (self.sources(scope).values(), True))
+            bindings = [(relation, self.can_bind(relation, name)) for relation in visible]
+            bindings = [(relation, certainty if certain_order else None)
+                        for relation, certainty in bindings if certainty is not False]
+            lateral = [(relation, certainty) for relation, certainty in bindings
+                       if isinstance(relation, Scope) and isinstance(relation.expression, exp.Lateral)]
+            if lateral and name != self.column and all(
+                isinstance(relation, exp.Table) or isinstance(relation.expression, exp.Lateral)
+                for relation, _ in bindings
+            ):
+                bindings = lateral
+            if bindings:
+                correlated_overlap |= has_nearer_bindings or not certain_order
+                has_nearer_bindings = True
+                candidates.extend(relation for relation, _ in bindings)
+            # A confirmed local column shadows the outer scopes. With only
+            # possible matches (incomplete column lists), continue looking.
+            if any(certainty is True for _, certainty in bindings):
+                break
+            if lateral_scope:
+                # The owner prefix has been considered; any later JOINs
+                # in that SELECT are not visible inside this lateral scope.
+                owner = scope.parent
+                scope = owner.parent if owner and owner.can_be_correlated else None
+            else:
+                scope = scope.parent if scope.can_be_correlated else None
+        return candidates, correlated_overlap
+
     def col(self, node, scope, path, mode, evidence, reason, alias_first):
         name, qualifier = _name(node.name), _name(node.table)
         sources = self.sources(scope)
@@ -332,7 +405,11 @@ class _Walker:
                 if not input_possible:
                     return
                 alias_collision = not group_input_proven
-        if not qualifier and isinstance(scope.expression, exp.Select):
+        if qualifier:
+            self.qualified_col(node, scope, path, mode, evidence, reason)
+            return
+        preceding_aliases = []
+        if isinstance(scope.expression, exp.Select):
             # A preceding result alias is a possible lexical source when no
             # physical column is known to shadow it (Spark lateral aliases).
             projection = node
@@ -343,28 +420,20 @@ class _Walker:
                 if item is projection:
                     bindings = [self.can_bind(s, name) for s in sources.values()]
                     if True not in bindings:
-                        for alias in previous:
-                            self.value(alias.this, scope, path, "gap" if None in bindings else mode,
-                                       evidence or node, reason)
+                        preceding_aliases = previous
                     break
                 if isinstance(item, exp.Alias) and _name(item.alias) == name:
                     previous.append(item)
-        if qualifier:
-            self.qualified_col(node, scope, path, mode, evidence, reason)
-            return
-        candidates = [s for s in sources.values() if self.can_bind(s, name) is not False]
-        if candidates:
-            explicit = [s for s in candidates if isinstance(s, Scope) and isinstance(s.expression, exp.Lateral)]
-            if explicit and name != self.column and all(
-                isinstance(s, exp.Table) or s in explicit for s in candidates
-            ):
-                candidates = explicit
-            for relation in candidates:
-                self.relation(relation, name, path, mode if len(candidates) == 1 and not alias_collision else "gap",
-                              evidence or node, reason)
-            return
-        if scope.parent and (scope.can_be_correlated or isinstance(scope.expression, exp.Lateral)):
-            self.col(node, scope.parent, path, mode, evidence, reason, False)
+        # A prior projection alias may take precedence, but that behavior
+        # depends on the SQL engine version/session. It does not exclude a
+        # feasible outer binding in a request without that runtime evidence.
+        candidates, correlated_overlap = self.unqualified_bindings(scope, name)
+        for alias in preceding_aliases:
+            self.value(alias.this, scope, path, "gap" if candidates else mode, evidence or node, reason)
+        ambiguous = correlated_overlap or len(candidates) != 1 or alias_collision or bool(preceding_aliases)
+        for relation in candidates:
+            self.relation(relation, name, path, "gap" if ambiguous else mode, evidence or node,
+                          "ambiguous_correlated_column" if correlated_overlap else reason)
 
     @staticmethod
     def json_tuple(call):

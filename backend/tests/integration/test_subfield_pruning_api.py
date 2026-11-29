@@ -125,3 +125,93 @@ def test_oversized_sql_cannot_silently_drop_requested_legacy_review():
             response = client.post("/api/sql/subfield-lineage", json={"sql": sql, **extra})
             assert response.status_code == 422
             assert len(response.content) < 4096
+
+
+def test_correlated_unqualified_read_keeps_path_local_until_inner_schema_is_known():
+    sql = """SELECT e.i, get_json_object(e.payload, '$.kept') FROM demo.events e
+        WHERE EXISTS (SELECT 1 FROM demo.dim d
+                      WHERE d.i = get_json_object(payload, '$.id'))"""
+    targets = [{"source": "demo.events", "column": "payload",
+                "paths": ["$.id", "$.kept", "$.unused"]}]
+    for dialect in ("hive", "spark"):
+        unbound = run(sql, targets, dialect=dialect)
+        assert verdicts(unbound) == {
+            ("payload", "$.id"): "UNKNOWN", ("payload", "$.kept"): "KEEP",
+            ("payload", "$.unused"): "PRUNE",
+        }
+
+        for inner_columns, outcome in [(["i"], "KEEP"), (["i", "payload"], "PRUNE")]:
+            complete = {"demo.dim": {"columns": inner_columns, "complete": True,
+                                      "version": "t1", "evidence": "fixture DDL"}}
+            result = run(sql, targets, dialect=dialect, source_schemas=complete)
+            assert verdicts(result)[("payload", "$.id")] == outcome
+
+        qualified = run(sql.replace("get_json_object(payload", "get_json_object(e.payload"),
+                        targets, dialect=dialect)
+        assert verdicts(qualified)[("payload", "$.id")] == "KEEP"
+
+
+def test_correlated_name_can_reach_an_outer_scope_through_an_uncertain_middle_scope():
+    sql = """SELECT e.i FROM demo.events e WHERE EXISTS (
+      SELECT 1 FROM demo.middle m WHERE EXISTS (
+        SELECT 1 FROM demo.dim d WHERE d.i = get_json_object(payload, '$.id')
+      )
+    )"""
+    result = run(sql, [{"source": "demo.events", "column": "payload",
+                        "paths": ["$.id", "$.unused"]}])
+    assert verdicts(result) == {("payload", "$.id"): "UNKNOWN", ("payload", "$.unused"): "PRUNE"}
+
+
+def test_lateral_rhs_does_not_bind_tables_joined_later():
+    sql = """SELECT sub.v FROM demo.events e
+        CROSS JOIN LATERAL (SELECT get_json_object(payload, '$.id') AS v FROM demo.dim d) sub
+        CROSS JOIN demo.future f"""
+    # e.payload is a possible binding with no schema supplied. f is never
+    # visible inside the preceding lateral subquery.
+    schemas = {"demo.dim": {"columns": ["i"], "complete": True, "version": "t1", "evidence": "fixture DDL"}}
+    result = run(sql, [{"source": "demo.future", "column": "payload", "paths": ["$.id"]}],
+                 source_schemas=schemas)
+    assert verdicts(result) == {("payload", "$.id"): "PRUNE"}
+
+
+def test_preceding_projection_alias_cannot_exclude_an_outer_ref_without_session_binding():
+    sql = """SELECT sub.x FROM demo.events e JOIN LATERAL
+        (SELECT '{}' AS payload, get_json_object(payload,'$.id') AS x FROM demo.dim d) sub ON TRUE"""
+    targets = [{"source": "demo.events", "column": "payload", "paths": ["$.id"]}]
+    for complete in (False, True):
+        result = run(sql, targets, source_schemas={"demo.dim": {
+            "columns": ["i"], "complete": complete, "version": "t1", "evidence": "fixture DDL"}})
+        # Spark's implicit lateral column aliases can be disabled in the session.
+        assert verdicts(result) == {("payload", "$.id"): "UNKNOWN"}
+
+
+def test_lateral_rhs_sees_sources_in_parenthesized_preceding_joins():
+    sql = """SELECT sub.v FROM (demo.events e CROSS JOIN demo.side s)
+        CROSS JOIN LATERAL (SELECT get_json_object(payload, '$.id') AS v) sub"""
+    result = run(sql, [{"source": "demo.events", "column": "payload", "paths": ["$.id", "$.unused"]}],
+                 source_schemas={"demo.side": {"columns": ["i"], "complete": True,
+                                              "version": "t1", "evidence": "fixture DDL"}})
+    assert verdicts(result) == {("payload", "$.id"): "UNKNOWN", ("payload", "$.unused"): "PRUNE"}
+
+
+def test_grouped_lateral_rhs_does_not_see_tables_joined_after_its_group():
+    sql = """SELECT x.v FROM (demo.events e CROSS JOIN LATERAL (
+        SELECT get_json_object(payload, '$.id') AS v) x) CROSS JOIN demo.future f"""
+    result = run(sql, [{"source": "demo.future", "column": "payload", "paths": ["$.id"]}])
+    assert verdicts(result) == {("payload", "$.id"): "PRUNE"}
+
+
+def test_lateral_rhs_resolves_a_preceding_derived_query_by_its_output_alias():
+    sql = """SELECT x.v FROM (SELECT payload FROM demo.events) e
+        CROSS JOIN LATERAL (SELECT get_json_object(payload, '$.id') AS v) x"""
+    result = run(sql, [{"source": "demo.events", "column": "payload", "paths": ["$.id", "$.unused"]}])
+    assert verdicts(result) == {("payload", "$.id"): "UNKNOWN", ("payload", "$.unused"): "PRUNE"}
+
+
+def test_lateral_rhs_sees_sources_through_multiple_parenthesized_groups():
+    sql = """SELECT x.v FROM ((demo.events e CROSS JOIN demo.side s) CROSS JOIN demo.side s2)
+        CROSS JOIN LATERAL (SELECT get_json_object(payload, '$.id') AS v) x"""
+    result = run(sql, [{"source": "demo.events", "column": "payload", "paths": ["$.id", "$.unused"]}],
+                 source_schemas={"demo.side": {"columns": ["i"], "complete": True,
+                                              "version": "t1", "evidence": "fixture DDL"}})
+    assert verdicts(result) == {("payload", "$.id"): "UNKNOWN", ("payload", "$.unused"): "PRUNE"}
