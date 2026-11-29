@@ -72,6 +72,50 @@ def _tokens(node):
     return tuple(out), True
 
 
+def _nonnull_operand(term):
+    test = plain(term.this) if isinstance(term, exp.Not) else None
+    return plain(test.this) if isinstance(test, exp.Is) and isinstance(test.expression, exp.Null) else None
+
+
+def _native_json_nonnull_column(term):
+    first = value = _nonnull_operand(term)
+    while isinstance(value, exp.JSONExtractScalar) and value.meta.get("pruning_json_text_extraction"):
+        keys, exact = _tokens(value.expression)
+        if not exact or not keys or any(kind != "key" for kind, _ in keys):
+            return None
+        value = plain(value.this)
+    if value is not first and isinstance(value, exp.Column) and not value.is_star:
+        return value
+    return None
+
+
+def _where_without_implied_empty_checks(predicate):
+    terms = tuple(conjunction(predicate))
+    if len(terms) < 2:
+        return None
+    nonempty = {column for term in terms if (column := _native_json_nonnull_column(term)) is not None}
+    if not nonempty:
+        return None
+    kept = []
+    for term in terms:
+        # Raw NULL also cannot yield a non-null result from this lookup.
+        operand = _nonnull_operand(term)
+        if isinstance(operand, exp.Column) and operand in nonempty:
+            continue
+        if isinstance(term, exp.NEQ):
+            left, right = plain(term.this), plain(term.expression)
+            if isinstance(left, exp.Literal):
+                left, right = right, left
+            # The same native named lookup cannot succeed on either of
+            # these inputs. Only a non-null test in the same AND proves
+            # this comparison redundant; OR must remain opaque here.
+            if (isinstance(left, exp.Column) and left in nonempty
+                    and isinstance(right, exp.Literal) and right.is_string and right.this in {"", "{}"}):
+                continue
+        kept.append(term)
+    return kept if len(kept) != len(terms) else None
+
+
 def _shared_lateral_aliases(query):
     """Find generated aliases whose spelling is not used as a qualifier.
 
@@ -598,6 +642,12 @@ class _Walker:
             control = query.args.get(clause)
             for item in control if isinstance(control, list) else [control] if control else []:
                 reason = clause + "_control"
+                if clause == "where" and isinstance(item, exp.Where):
+                    remaining = _where_without_implied_empty_checks(item.this)
+                    if remaining is not None:
+                        for term in remaining:
+                            self.value(term, scope, (), mode, None, reason)
+                        continue
                 for ordered in item.expressions if clause in {"group", "order", "sort"} else []:
                     value = ordered.this if isinstance(ordered, exp.Ordered) else ordered
                     if isinstance(value, exp.Literal) and value.is_int and int(value.this) > 0:
