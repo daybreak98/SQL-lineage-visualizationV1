@@ -530,6 +530,20 @@ def _mark_json_text_values(node, sql):
 
 
 
+def _mark_json_tuple_text_values(node, sql):
+    for lateral in node.find_all(exp.Lateral):
+        call = lateral.this
+        if not lateral.args.get("view") or type(call) is not exp.Anonymous or call.name.lower() != "json_tuple":
+            continue
+        start, end = call.meta.get("start"), call.meta.get("end")
+        aliases = lateral.alias_column_names
+        if (start is not None and end is not None and sql[start:end + 1].lower() == "json_tuple"
+                and aliases and len(aliases) == len(call.expressions) - 1
+                and len({name.casefold() for name in aliases}) == len(aliases)):
+            # These generated slots are SQL strings, not nested JSON objects.
+            call.meta["pruning_json_tuple_text_extraction"] = True
+
+
 # Retain only Spark schemas exercised by the bounded non-OUTER row rule.
 # A generic SQLGlot DataType is not validation of a Spark schema string.
 _FIXED_EXPLODE_ARRAY_DDL = re.compile(
@@ -894,6 +908,9 @@ def parse_result_statements(
                 if (dialect.lower() in {"hive", "spark"} and not unresolved_function_ddl
                         and "get_json_object" not in macros and "get_json_object" not in function_bindings):
                     _mark_json_text_values(node, sql)
+                    # A known override of either end cannot prove the text reparse.
+                    if external_complete and "json_tuple" not in macros and "json_tuple" not in function_bindings:
+                        _mark_json_tuple_text_values(node, sql)
                 if spark and complete and not udf_sql and not unresolved_function_ddl and not any(
                     name in macros or name in function_bindings for name in _EXPLODE_ROW_BUILTINS
                 ):
