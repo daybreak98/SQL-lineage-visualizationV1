@@ -123,6 +123,58 @@ _OPERATIONAL_DFS_VALUES = {
 }
 _OPERATIONAL_SPARK_FILE_COUNTS = frozenset({"10", "100", "200", "1000"})
 
+# Exact upstream settings observed on Spark tasks, without vendor equivalents.
+# Layout and admission are separate: an executable query can still observe
+# file placement, partition membership or encounter order.
+_SPARK_STANDARD_LAYOUT_VALUES = {
+    "hive.merge.sparkfiles": "false",
+    "hive.merge.mapfiles": "false",
+    "hive.merge.mapredfiles": "false",
+    "spark.sql.parquet.filterPushdown": "true",
+    "spark.sql.parquet.enableVectorizedReader": "true",
+}
+_SPARK_STANDARD_LAYOUT_COUNTS = frozenset({
+    "mapreduce.input.fileinputformat.split.maxsize",
+    "hive.exec.reducers.bytes.per.reducer",
+    "spark.sql.files.maxRecordsPerFile",
+})
+_SPARK_STANDARD_NETWORK_WAITS = frozenset({"spark.network.timeout", "spark.rpc.askTimeout"})
+_SPARK_HIVE_ADMISSION_VALUES = {
+    "hive.strict.checks.type.safety": "false",
+    "hive.mapred.mode": "nonstrict",
+}
+_LAYOUT_COLUMNS = frozenset({
+    "_metadata", "input__file__name", "block__offset__inside__file",
+    "row__offset__inside__block", "raw__data__size", "row__id",
+})
+_LAYOUT_FUNCTIONS = frozenset({
+    "spark_partition_id", "monotonically_increasing_id", "input_file_name",
+    "input_file_block_start", "input_file_block_length",
+})
+_LAYOUT_EXPRESSIONS = (
+    exp.Limit, exp.Fetch, exp.Offset, exp.TableSample, exp.Window, exp.Rand, exp.Randn, exp.Uuid,
+    exp.First, exp.Last, exp.FirstValue, exp.LastValue, exp.AnyValue, exp.ArrayAgg,
+    exp.ArrayUniqueAgg, exp.GroupConcat, exp.ArgMin, exp.ArgMax,
+)
+
+
+def _spark_standard_layout_setting(setting: re.Match) -> bool:
+    key = setting[1]
+    value = setting.group().partition("=")[2].strip()
+    if key in _SPARK_STANDARD_LAYOUT_COUNTS:
+        return bool(re.fullmatch(r"[1-9][0-9]{0,18}", value)) and int(value) <= 9_223_372_036_854_775_807
+    return _SPARK_STANDARD_LAYOUT_VALUES.get(key) == value
+
+
+def _observes_execution_layout(statement: exp.Expression) -> bool:
+    return any(
+        isinstance(node, _LAYOUT_EXPRESSIONS)
+        or (isinstance(node, exp.Anonymous) and node.name.casefold() in _LAYOUT_FUNCTIONS)
+        or (isinstance(node, exp.Column)
+            and any(part.name.casefold() in _LAYOUT_COLUMNS for part in node.parts))
+        for node in statement.walk()
+    )
+
 
 _WRITE_ROUTING_SETTINGS = frozenset({
     "hive.invalid.val.backup.partition.enable",
@@ -136,6 +188,12 @@ def _operational_setting(setting: re.Match, dialect: str) -> bool:
     key = setting[1].casefold()
     raw_value = setting.group().partition("=")[2].strip()
     value = raw_value.casefold()
+    if dialect == "spark":
+        if setting[1] in _SPARK_STANDARD_NETWORK_WAITS:
+            return bool(re.fullmatch(r"[1-9][0-9]{0,8}(?:ms|s|m)", raw_value))
+        if setting[1] in _SPARK_HIVE_ADMISSION_VALUES:
+            # Hive StrictChecks gates admission, not the accepted query's binding.
+            return raw_value == _SPARK_HIVE_ADMISSION_VALUES[setting[1]]
     if setting[1] == "spark.sql.adaptive.coalescePartitions.enabled":
         # Spark AQE only coalesces existing post-shuffle partitions.
         return dialect == "spark" and raw_value == "true"
@@ -838,6 +896,7 @@ def parse_result_statements(
     unbound_sink_is_terminal = False
     unbound_sink_has_closed_prelude = True
     resource_prelude_open = True
+    spark_layout_configured = False
     for index, (task, start, end) in enumerate(slices):
         if task != current_task:
             macros = dict(supplied_macros)
@@ -845,6 +904,7 @@ def parse_result_statements(
             unresolved_function_ddl = False
             current_task = task
             resource_prelude_open = True
+            spark_layout_configured = False
         statement = normalized[start:end].rstrip()
         unsupported_statement = False
         if fm_sink is not None and fm_sink.literal is None and end <= fm_sink.offset:
@@ -888,6 +948,9 @@ def parse_result_statements(
             if hive_like and _FUNCTION_DDL.match(statement):
                 unresolved_function_ddl = True
             setting = _SET.fullmatch(statement) if hive_like else None
+            if spark and setting and _spark_standard_layout_setting(setting):
+                spark_layout_configured = True
+                continue
             if setting and _operational_setting(setting, dialect.lower()):
                 continue
             if setting and setting[1].casefold() in _WRITE_ROUTING_SETTINGS:
@@ -945,6 +1008,8 @@ def parse_result_statements(
                     complete &= expanded
                     _normalize_bigint_cast(node, macros, function_bindings)
                 complete &= _mark_template_references(node)
+                if spark_layout_configured and _observes_execution_layout(node):
+                    complete = False
                 node.meta["pruning_export_task"] = task
                 if fm_sink is not None and start <= fm_sink.offset < end:
                     table = _insert_table(node)

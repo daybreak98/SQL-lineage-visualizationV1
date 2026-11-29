@@ -86,6 +86,8 @@ LATERAL VIEW EXPLODE(SPLIT(GET_JSON_OBJECT(e.payload, '$.items'), ',')) x AS ite
 
 **不确定原因列出了 SET。** 当未核实的活跃设置阻碍判定，`pruning.entries[].reason` 可能给出原 SQL 行号和键名（最多 3 项，不返回值）。先核对实际运行版本中的配置作用。列出该键不是说它一定改变结果，也不表示缺口只有这一个；不要为了得到可剪结论先临时删掉配置。
 
+只安排读取、写出或执行等待方式的标准 Spark 设置，不会凭空多读一个 JSON 键；如果 SQL 本身观察文件或执行次序，仍保守。见 [支持的 Spark 标准执行设置](dev2-spark-standard-settings.md)。
+
 剪枝结论只针对本次输入，不代表其他下游也能一起删。
 
 更多启动和界面操作见 [亚字段血缘工作台](../SUBFIELD_WORKBENCH.md)。
