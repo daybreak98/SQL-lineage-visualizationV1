@@ -5,7 +5,9 @@ import json
 import re
 
 from app.services.subfield_hive_path import HIVE_LITERAL_GAP
-from app.services.subfield_result_demands import JSON_REPARSE, JSON_TUPLE_ESCAPE_GAP, collect_result_demands
+from app.services.subfield_result_demands import (
+    JSON_REPARSE, JSON_TUPLE_ESCAPE_GAP, SPARK_QUOTED_VALUE_GAP, collect_result_demands,
+)
 from app.services.subfield_result_parser import parse_result_statements
 from app.services.subfield_spark_path import SPARK_LITERAL_GAP
 
@@ -238,6 +240,8 @@ def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=
             reason = (f"在原 SQL 第 {line} 行，{name} 的第 {argument} 个实参能追到这条 JSON 路径；"
                       "缺少同版本函数怎样使用该参数的说明，不能确认可剪。")
             return "UNKNOWN", reason, gaps
+        if any(gap.get("reason") == SPARK_QUOTED_VALUE_GAP for gap in gaps):
+            return "UNKNOWN", "Spark 的双引号可能引用列，而非普通字符串；未确认会话设置，不能确认可剪。", gaps
         if any(gap.get("reason") == JSON_TUPLE_ESCAPE_GAP for gap in gaps):
             return "UNKNOWN", "Spark 可能保留或去掉键名里的反斜杠，两种键名都不能确认可剪。", gaps
         for code, engine in ((HIVE_LITERAL_GAP, "Hive"), (SPARK_LITERAL_GAP, "Spark")):

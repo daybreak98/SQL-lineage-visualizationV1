@@ -26,6 +26,14 @@ _READ_WITHOUT_TEXT_PROOF = "read_without_text_proof"
 _GAP_WITHOUT_TEXT_PROOF = "gap_without_text_proof"
 _ROOT_NULL_TEST = "root_null_test"
 JSON_TUPLE_ESCAPE_GAP = "spark_json_tuple_key_escape"
+SPARK_QUOTED_VALUE_GAP = "spark_double_quoted_value"
+
+
+def _possible_spark_column(node):
+    if isinstance(node, exp.Literal) and (name := node.meta.get("pruning_possible_spark_identifier")) is not None:
+        # Dots in this token are part of a single quoted name.
+        return exp.Column(this=exp.to_identifier(name, quoted=True))
+    return None
 
 
 def _without_text_proof(mode):
@@ -134,7 +142,8 @@ def _where_without_implied_empty_checks(predicate):
             # these inputs. Only a non-null test in the same AND proves
             # this comparison redundant; OR must remain opaque here.
             if (isinstance(left, exp.Column) and left in nonempty
-                    and isinstance(right, exp.Literal) and right.is_string and right.this in {"", "{}"}):
+                    and isinstance(right, exp.Literal) and right.is_string
+                    and right.meta.get("pruning_plain_text_literal") and right.this in {"", "{}"}):
                 continue
         kept.append(term)
     return kept if len(kept) != len(terms) else None
@@ -246,6 +255,8 @@ class _Walker:
             node = node.anchor
         line = next((n.meta["line"] for n in node.walk() if n.meta.get("line")), None) if node is not None else None
         evidence = self.gaps if gap else self.reads
+        if gap and node is not None and "pruning_possible_spark_identifier" in node.meta:
+            reason = SPARK_QUOTED_VALUE_GAP
         row = dict(path=path, line=line, reason=reason)
         if direct_hive_lookup:
             row["hive_member_lookup"] = True
@@ -559,7 +570,7 @@ class _Walker:
                 scope = scope.parent if scope.can_be_correlated else None
         return candidates, correlated_overlap
 
-    def col(self, node, scope, path, mode, evidence, reason, alias_first):
+    def col(self, node, scope, path, mode, evidence, reason, alias_first, *, projection_site=None):
         name, qualifier = _name(node.name), _name(node.table)
         sources = self.sources(scope)
         alias_collision = False
@@ -587,7 +598,7 @@ class _Walker:
         if isinstance(scope.expression, exp.Select):
             # A preceding result alias is a possible lexical source when no
             # physical column is known to shadow it (Spark lateral aliases).
-            projection = node
+            projection = projection_site if projection_site is not None else node
             while projection.parent is not None and projection.parent is not scope.expression:
                 projection = projection.parent
             previous = []
@@ -765,7 +776,7 @@ class _Walker:
 
     def _plain_branch_projection(self, scope, slot):
         expr = plain(scope.expression.selects[slot])
-        if isinstance(expr, exp.Null) or isinstance(expr, exp.Literal) and expr.is_string:
+        if isinstance(expr, exp.Null) or isinstance(expr, exp.Literal) and expr.meta.get("pruning_plain_text_literal"):
             return True
         if (type(expr) is not exp.JSONExtractScalar or set(expr.args) - {"this", "expression"}
                 or "pruning_native_path_gap" in expr.meta):
@@ -867,8 +878,18 @@ class _Walker:
             if path or not self._guarded_column(node, scope, mode, evidence, reason, guards):
                 self.col(node, scope, path, mode, evidence, reason, alias_first)
         elif (mode == "read" and not path and isinstance(node, exp.Is) and isinstance(node.expression, exp.Null)
-              and isinstance(column := plain(node.this), exp.Column) and not column.is_star):
-            self.value(column, scope, (), _ROOT_NULL_TEST, evidence or node, reason, alias_first, guards)
+              and (column := (operand if isinstance(operand := plain(node.this), exp.Column)
+                              else _possible_spark_column(operand))) is not None and not column.is_star):
+            if column is operand:
+                self.value(column, scope, (), _ROOT_NULL_TEST, evidence or node, reason, alias_first, guards)
+            else:
+                # Literal has no input dependence; a forwarded column only
+                # contributes its SQL nullness, not the content of every key.
+                self.col(column, scope, (), _ROOT_NULL_TEST, operand, reason, alias_first, projection_site=operand)
+        elif (possible := _possible_spark_column(node)) is not None:
+            gap_mode = (_GAP_WITHOUT_TEXT_PROOF if mode in {_READ_WITHOUT_TEXT_PROOF, _GAP_WITHOUT_TEXT_PROOF}
+                        else "gap")
+            self.col(possible, scope, path, gap_mode, node, reason, alias_first, projection_site=node)
         elif isinstance(node, exp.And) and not path and (guards or infer_guards):
             terms = tuple(conjunction(node))
             conditions = [literal_guard(term) if infer_guards else None for term in terms]

@@ -24,7 +24,8 @@ def plain(node):
 def literal_tag(node):
     node = plain(node)
     return (node.this.casefold() if isinstance(node, exp.Literal)
-            and node.is_string and _TAG.fullmatch(node.this) else None)
+            and node.is_string and node.meta.get("pruning_plain_text_literal")
+            and _TAG.fullmatch(node.this) else None)
 
 
 def conjunction(node):

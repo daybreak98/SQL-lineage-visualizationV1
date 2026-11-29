@@ -504,7 +504,15 @@ def _parse_at(sql: str, start: int, end: int, dialect: Dialect, lines: list[int]
             meta["col"] = meta["end"] - lines[meta["line"] - 1] + 1
             if (hive or spark) and isinstance(part, exp.Literal) and part.is_string:
                 raw = sql[meta["start"]:meta["end"] + 1]
-                if raw.startswith("'$"):
+                if (raw == "'" + part.this + "'"
+                        and not any(c in part.this for c in ("'", "\\", "\r", "\n", "${", "{{", "{%"))):
+                    meta["pruning_plain_text_literal"] = True
+                if (spark and raw.startswith('"') and raw.endswith('"')
+                        and not isinstance(part.parent, exp.Column)):
+                    # These bytes may name one column under Spark ANSI
+                    # double-quoted identifiers, even if SQLGlot saw text.
+                    meta["pruning_possible_spark_identifier"] = raw[1:-1].replace('""', '"')
+                elif raw.startswith("'$"):
                     # Literal arguments can also be forwarded into a macro.
                     meta["pruning_written_json_path"] = (hive_written_path(raw) if hive
                                                          else spark_written_path(raw, keep_sql_escapes=keep_sql_escapes))
@@ -556,6 +564,9 @@ def _read_macro(sql: str, start: int, end: int, dialect: Dialect, lines: list[in
     body = _parse_at(sql, start + match.start(3), end, dialect, lines)
     if any(isinstance(part, (exp.Query, exp.UDTF, exp.Star, exp.Window, exp.AggFunc, exp.Command,
                              exp.Alias, exp.DDL, exp.DML))
+           # A quoted Spark value can be a formal reference. Do not
+           # substitute it as a proven constant inside an unknown session.
+           or "pruning_possible_spark_identifier" in part.meta
            or (isinstance(part, exp.Column)
                and (part.table or part.is_star or part.name.lower() not in formals))
            for part in body.walk()):
@@ -639,19 +650,12 @@ def _finalize_native_json_paths(node, *, native, hive):
             value.meta["pruning_hive_member_lookup"] = True
 
 
-def _mark_json_text_values(node, sql):
-    for value in node.find_all(exp.JSONExtractScalar, exp.Literal):
+def _mark_json_text_extractions(node, sql):
+    for value in node.find_all(exp.JSONExtractScalar):
         start, end = value.meta.get("start"), value.meta.get("end")
         if start is None or end is None:
             continue
-        raw = sql[start:end + 1]
-        if isinstance(value, exp.Literal):
-            # A double-quoted token can be an identifier in Spark. A
-            # templated value does not certify a stable branch type either.
-            if (value.is_string and raw == "'" + value.this + "'"
-                    and not any(c in value.this for c in ("'", "\\", "\r", "\n", "${", "{{", "{%"))):
-                value.meta["pruning_plain_text_literal"] = True
-        elif (raw.lower() == "get_json_object" and not isinstance(value.parent, exp.Dot)
+        if (sql[start:end + 1].lower() == "get_json_object" and not isinstance(value.parent, exp.Dot)
                 and set(value.args) == {"this", "expression"}):
             value.meta["pruning_json_text_extraction"] = True
 
@@ -1077,7 +1081,7 @@ def parse_result_statements(
                 native_json = (not unresolved_function_ddl
                                and "get_json_object" not in macros and "get_json_object" not in function_bindings)
                 if (hive or spark) and native_json:
-                    _mark_json_text_values(node, sql)
+                    _mark_json_text_extractions(node, sql)
                 if ((hive or spark) and external_complete and not unresolved_function_ddl
                         and "json_tuple" not in macros and "json_tuple" not in function_bindings):
                     _mark_native_json_tuples(node, sql, spark=spark, keep_sql_escapes=spark_keep_sql_escapes)
