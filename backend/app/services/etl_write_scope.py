@@ -499,13 +499,15 @@ class SelectedRootReads:
         if not self.reads or not assessment or review.get("unmatched_protected_outputs"):
             return
         entries = assessment["entries"]
+        from app.services.subfield_review import _ambiguous_legacy_key, _explicit_literal_identities
+
         existing = {(e["source"], e["column"], e["key"]): e for e in entries}
+        explicit_literals = _explicit_literal_identities(candidates)
         for candidate in candidates:
             for key in candidate["keys"]:
-                # No explicit literal_key protocol exists on this master.
-                if not key or any(char in key for char in "$.[]*"):
-                    continue
                 identity = candidate["source"], candidate["column"], key
+                if identity not in explicit_literals and _ambiguous_legacy_key(key):
+                    continue
                 if identity not in self.reads:
                     continue
                 entry = existing.get(identity)

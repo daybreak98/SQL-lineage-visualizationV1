@@ -129,6 +129,19 @@ def _group_demands(entries):
     ]
 
 
+def _ambiguous_legacy_key(key):
+    # Do not interpret or rewrite the string. These spellings need explicit
+    # literal intent before they can support an absence result.
+    return (not key or key[0].isspace() or key[-1].isspace() or key.startswith("$")
+            or any(char in key for char in (".", "[", "]", "*", "\\", "'", '"')))
+
+
+def _explicit_literal_identities(candidates):
+    return {(c["source"], c["column"], key)
+            for c in candidates if c.get("key_format") == "literal_key"
+            for key in c["keys"] if isinstance(key, str)}
+
+
 def _candidate_assessment(result, review, mappings, candidates, direct):
     def unknown(reason):
         return {"status": "UNKNOWN", "entries": [], "reason": reason}
@@ -233,6 +246,7 @@ def _candidate_assessment(result, review, mappings, candidates, direct):
     projection_scope_closed = bool(counts) and set(mappings) == {
         (1, scope, slot) for scope, size in counts.items() for slot in range(1, size + 1)
     }
+    explicit_literals = _explicit_literal_identities(candidates)
     entries = []
     seen = set()
     for candidate in candidates:
@@ -251,10 +265,12 @@ def _candidate_assessment(result, review, mappings, candidates, direct):
             if identity in seen:
                 continue
             seen.add(identity)
-            if carrier not in closed:
-                status, reason = "UNKNOWN", carrier_reason
-            elif key in observed.get(carrier, ()):
+            if identity not in explicit_literals and _ambiguous_legacy_key(key):
+                status, reason = "UNKNOWN", "AMBIGUOUS_KEY_FORMAT"
+            elif carrier in closed and key in observed.get(carrier, ()):
                 status, reason = "OBSERVED", "OVERLAPS_OBSERVED_PATH"
+            elif carrier not in closed:
+                status, reason = "UNKNOWN", carrier_reason
             elif not projection_scope_closed:
                 status, reason = "UNKNOWN", "PROJECTION_SCOPE_NOT_CLOSED"
             else:
@@ -281,6 +297,10 @@ def _filtered_key_evidence(result, ports, candidates):
     if not site or not mapping["root"] or _port(mapping) != _port(ports[0]):
         return None
     value, control = site["value"], site["control"]
+    key = value["path_tokens"][0]["value"]
+    identity = (value["source"], value["column"], key)
+    if _ambiguous_legacy_key(key) and identity not in _explicit_literal_identities(candidates):
+        return None
     if (_port(value["port"]) != _port(mapping) or value["binding"] != TERMINAL_BINDING
             or (control["statement"], control["scope"]) != _port(mapping)[:2]):
         return None

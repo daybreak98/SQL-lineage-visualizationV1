@@ -4,7 +4,7 @@ import logging
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.middleware.local_delivery import MAX_SQL_CHARS
 from app.api.subfield_fact_cache import FactCacheRoute, fact_key, read_facts, propose_facts
@@ -30,6 +30,9 @@ class CandidateKeys(BaseModel):
     source: str = Field(min_length=1)
     column: str = Field(min_length=1)
     keys: list[Annotated[str, Field(max_length=256)]] = Field(min_length=1, max_length=50)
+    key_format: Literal["literal_key"] | None = Field(
+        default=None, description="keys are exact top-level JSON member names; path expressions are unsupported.",
+    )
 
 
 class SubfieldRequest(BaseModel):
@@ -40,6 +43,32 @@ class SubfieldRequest(BaseModel):
     include_two_step_evidence: bool = False
     protected_outputs: list[ProtectedOutput] | None = None
     candidate_keys: list[CandidateKeys] | None = Field(default=None, max_length=25)
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_candidate_key_formats(cls, value):
+        # Validate at request level, where the original array indices are known.
+        candidates = value.get("candidate_keys") if isinstance(value, dict) else None
+        if not isinstance(candidates, (list, tuple)):
+            return value
+        errors = []
+        for index, candidate in enumerate(candidates):
+            if not isinstance(candidate, dict):
+                continue
+            fields = []
+            if candidate.get("key_format") not in (None, "literal_key"):
+                fields.append("key_format")
+            fields.extend(field for field in ("path", "paths", "literal_key") if field in candidate)
+            errors.extend({"loc": ["body", "candidate_keys", index, field]} for field in fields)
+        if errors:
+            # Only fixed field names and original indices are safe to return.
+            raise HTTPException(status_code=422, detail={
+                "code": "UNSUPPORTED_CANDIDATE_KEY_FORMAT",
+                "message": "Supply top-level member names in keys with key_format='literal_key'; JSON paths are not supported.",
+                "loc": errors[0]["loc"],
+                "errors": errors,
+            })
+        return value
 
 
 @router.post("/sql/subfield-lineage")
