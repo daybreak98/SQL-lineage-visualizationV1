@@ -170,3 +170,17 @@ def test_hive_earlier_physical_elements_can_shift_the_reparsed_index_through_cte
         "$.groups[0]": "UNKNOWN", "$.groups[0].id": "UNKNOWN",
         "$.groups[0].peer": "PRUNE", "$.outside": "PRUNE",
     }
+
+
+@pytest.mark.parametrize("consumer", ["{}", "opaque_udf({})"])
+def test_hive_native_member_projection_keeps_direct_and_opaque_input_uncertain(consumer):
+    # The native Hive lookup returns [{"key":1}] before removing groups[0].id
+    # and NULL after, even without a second JSON reader in the SQL.
+    read = consumer.format("get_json_object(e.payload,'$.groups.id')")
+    sql = f"SELECT {read} FROM db.events e"
+    affected, sibling, unrelated = "$.groups[0].id", "$.groups[0].peer", "$.outside"
+    paths = [affected, sibling, unrelated]
+    hive = _analyze(sql, paths, dialect="hive")
+    assert _statuses(hive) == {affected: "UNKNOWN", sibling: "PRUNE", unrelated: "PRUNE"}
+    assert hive[affected]["evidence"][0]["path"] == "$.groups.id"
+    assert _statuses(_analyze(sql, paths, dialect="spark")) == dict.fromkeys(paths, "PRUNE")

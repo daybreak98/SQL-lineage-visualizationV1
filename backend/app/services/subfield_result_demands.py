@@ -1,5 +1,6 @@
 """Backward demand walk from final result values and row controls."""
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from sqlglot import exp
 from sqlglot.errors import OptimizeError, SqlglotError
@@ -28,6 +29,16 @@ def _without_text_proof(mode):
     # Only new reparse evidence depends on this flag; preserve the existing
     # direct path/column reads and existing gaps across coercion.
     return _READ_WITHOUT_TEXT_PROOF if mode in {"read", _READ_WITHOUT_TEXT_PROOF} else _GAP_WITHOUT_TEXT_PROOF
+
+
+@dataclass(frozen=True)
+class _HiveMemberLookup:
+    anchor: exp.Expression
+    selectors: tuple
+
+
+def _hive_lookup_selectors(evidence):
+    return evidence.selectors if isinstance(evidence, _HiveMemberLookup) else ()
 
 
 def _name(x):
@@ -148,9 +159,14 @@ class _Walker:
         self.direct_result_scopes = set()
 
     def note(self, path, node, reason, gap=False):
+        direct_hive_lookup = bool(path and path == _hive_lookup_selectors(node))
+        if isinstance(node, _HiveMemberLookup):
+            node = node.anchor
         line = next((n.meta["line"] for n in node.walk() if n.meta.get("line")), None) if node is not None else None
         evidence = self.gaps if gap else self.reads
         row = dict(path=path, line=line, reason=reason)
+        if direct_hive_lookup:
+            row["hive_member_lookup"] = True
         if row not in evidence:
             evidence.append(row)
 
@@ -260,7 +276,7 @@ class _Walker:
         return True
 
     def select(self, scope, slot=None, path=(), mode="read", evidence=None, reason="final_projection"):
-        key = id(scope), slot, path, mode, reason
+        key = id(scope), slot, path, mode, reason, _hive_lookup_selectors(evidence)
         if key in self.slots_seen:
             return
         self.slots_seen.add(key)
@@ -594,7 +610,7 @@ class _Walker:
                     self.relation(relation, None, (), "gap", join, "unsupported_natural_join")
 
     def extract(self, value, field, scope, path, mode, evidence, reason, alias_first=False,
-                key_literal=False, json_text_result=False):
+                key_literal=False, json_text_result=False, hive_member_lookup=False):
         if key_literal:
             tokens, exact = (((("key", field.this),), True)
                              if isinstance(field, exp.Literal) and field.is_string else ((), False))
@@ -605,6 +621,11 @@ class _Walker:
             # index into that result is not an index into the input array.
             self.value(value, scope, tokens, "gap", evidence, "wildcard_result_shape", alias_first)
         elif exact:
+            if (hive_member_lookup and not path and any(kind == "key" for kind, _ in tokens[1:])
+                    and not _hive_lookup_selectors(evidence)):
+                # Keep the tag through transparent aliases and opaque
+                # consumers, but never attach it to a different source path.
+                evidence = _HiveMemberLookup(evidence, tokens)
             # A downstream JSON path on a proven text extraction parses its
             # result again; it does not traverse the original JSON object.
             if path and json_text_result and mode in {_READ_WITHOUT_TEXT_PROOF, _GAP_WITHOUT_TEXT_PROOF}:
@@ -697,7 +718,8 @@ class _Walker:
               guards=(), infer_guards=False):
         if node is None:
             return
-        key = id(node), id(scope), path, mode, reason, alias_first, guards, infer_guards
+        key = (id(node), id(scope), path, mode, reason, alias_first, guards, infer_guards,
+               _hive_lookup_selectors(evidence))
         if key in self.values_seen:
             return
         self.values_seen.add(key)
@@ -717,7 +739,8 @@ class _Walker:
                 self.value(child, scope, (), mode, evidence, reason, alias_first, guards)
         elif isinstance(node, (exp.JSONExtract, exp.JSONExtractScalar)):
             self.extract(node.this, node.expression, scope, path, mode, evidence or node, reason, alias_first,
-                         json_text_result=node.meta.get("pruning_json_text_extraction", False))
+                         json_text_result=node.meta.get("pruning_json_text_extraction", False),
+                         hive_member_lookup=node.meta.get("pruning_hive_member_lookup", False))
         elif isinstance(node, (exp.FromJson, exp.JSONFormat, exp.ParseJSON)):
             # SQL serialization can validate, normalize, omit, and reorder
             # fields. Do not push an output path through as an input path or

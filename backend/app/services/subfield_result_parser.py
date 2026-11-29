@@ -512,7 +512,13 @@ def _normalize_bigint_cast(node, macros, function_bindings):
             call.replace(cast)
 
 
-def _mark_json_text_values(node, sql):
+_HIVE_LITERAL_MEMBER_PATH = re.compile(
+    r"\s*,\s*'\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[(?:[0-9]{1,9})\])+'\s*\)",
+    re.ASCII,
+)
+
+
+def _mark_json_text_values(node, sql, *, hive=False):
     for value in node.find_all(exp.JSONExtractScalar, exp.Literal):
         start, end = value.meta.get("start"), value.meta.get("end")
         if start is None or end is None:
@@ -527,6 +533,10 @@ def _mark_json_text_values(node, sql):
         elif (raw.lower() == "get_json_object" and not isinstance(value.parent, exp.Dot)
                 and set(value.args) == {"this", "expression"}):
             value.meta["pruning_json_text_extraction"] = True
+            if hive and isinstance(value.this, exp.Column) and not value.this.is_star:
+                column_end = value.this.this.meta.get("end")
+                if column_end is not None and _HIVE_LITERAL_MEMBER_PATH.match(sql, column_end + 1):
+                    value.meta["pruning_hive_member_lookup"] = True
 
 
 
@@ -907,7 +917,7 @@ def parse_result_statements(
             if supported:
                 if (dialect.lower() in {"hive", "spark"} and not unresolved_function_ddl
                         and "get_json_object" not in macros and "get_json_object" not in function_bindings):
-                    _mark_json_text_values(node, sql)
+                    _mark_json_text_values(node, sql, hive=dialect.lower() == "hive")
                     # A known override of either end cannot prove the text reparse.
                     if external_complete and "json_tuple" not in macros and "json_tuple" not in function_bindings:
                         _mark_json_tuple_text_values(node, sql)

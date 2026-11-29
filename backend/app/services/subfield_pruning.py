@@ -95,11 +95,7 @@ def _crosses_reparse_boundary(candidate, observed):
     return False
 
 
-def _overlaps_hive_reparsed_projection(candidate, observed):
-    if JSON_REPARSE not in observed:
-        return False
-    boundary = observed.index(JSON_REPARSE)
-    carrier = observed[:boundary]
+def _overlaps_hive_member_projection(candidate, carrier, *, reparsed_first_kind=None):
     for i, (physical, selector) in enumerate(zip(candidate, carrier)):
         if _component_matches(physical, selector):
             continue
@@ -109,7 +105,7 @@ def _overlaps_hive_reparsed_projection(candidate, observed):
         # omitting missing values and flattening lists. A downstream index
         # in the reparsed result is not an index of the original members.
         carrier_suffix = carrier[i:]
-        if (len(observed) > boundary + 1 and observed[boundary + 1][0] == "key"
+        if (reparsed_first_kind == "key"
                 and not any(kind in {"index", "any_element"} for kind, _ in carrier_suffix)):
             # Without an intervening array selection the implicit projection
             # is still an array; the outer named-root lookup cannot read it.
@@ -118,6 +114,16 @@ def _overlaps_hive_reparsed_projection(candidate, observed):
         projected_keys = (value for kind, value in carrier_suffix if kind == "key")
         return all(a == b for a, b in zip(original_keys, projected_keys))
     return False
+
+
+def _overlaps_hive_projection(candidate, read):
+    observed = read["path"]
+    if JSON_REPARSE in observed:
+        boundary = observed.index(JSON_REPARSE)
+        first_after_reparse = observed[boundary + 1][0] if len(observed) > boundary + 1 else None
+        return _overlaps_hive_member_projection(candidate, observed[:boundary],
+                                                reparsed_first_kind=first_after_reparse)
+    return read.get("hive_member_lookup", False) and _overlaps_hive_member_projection(candidate, observed)
 
 
 def _same_name(left, right):
@@ -171,7 +177,7 @@ def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=
         return "UNKNOWN", "这个路径可能被尚未解析清楚的 SQL 或函数使用，不能确认可剪。", gaps
     if hive:
         projected = [r for r in (*demands["reads"], *demands["gaps"])
-                     if _overlaps_hive_reparsed_projection(candidate, r["path"])]
+                     if _overlaps_hive_projection(candidate, r)]
         if projected:
             return "UNKNOWN", "该路径可能为 Hive 数组的隐式成员投影提供值，无法确认可剪。", projected
     if not parsed or not demands["complete"]:
