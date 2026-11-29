@@ -67,3 +67,5 @@ $result.pruning.entries | Select-Object path, status, reason
 **当前限制**：读出的 JSON 字符串再次解析时，普通血缘里的 `uses` 可能用 `::json` 标识二次解析。当前剪枝入口还没有完整接通这种路径表示。不要把它手工改写成普通点路径后据此删键；先保留，并用证据核对父包。剪枝结论也只针对本次传入的任务，不代表其他下游可以一起删。
 
 更多启动和界面操作见 [亚字段血缘工作台](../SUBFIELD_WORKBENCH.md)。
+
+设计细节见 [dev2 亚字段血缘架构与处理原理](dev2-subfield-architecture.md)。
