@@ -4,7 +4,7 @@ from collections.abc import Mapping
 import json
 import re
 
-from app.services.subfield_result_demands import collect_result_demands
+from app.services.subfield_result_demands import JSON_REPARSE, collect_result_demands
 from app.services.subfield_result_parser import parse_result_statements
 
 
@@ -12,6 +12,7 @@ _MEMBER = re.compile(r"\.([^\W]+)")
 _INDEX = re.compile(r"\[(0|[1-9]\d*)\]")
 _SINGLE_QUOTED = re.compile(r"\['((?:[^'\\]|\\['\\])*)'\]")
 _DECODER = json.JSONDecoder()
+_REPARSE_PATH_MARKER = "::json"
 
 
 def decode_candidate(path):
@@ -29,6 +30,9 @@ def decode_candidate(path):
         elif m := _SINGLE_QUOTED.match(path, i):
             tokens.append(("key", re.sub(r"\\(['\\])", r"\1", m[1])))
             i = m.end()
+        elif path.startswith(_REPARSE_PATH_MARKER, i):
+            tokens.append(JSON_REPARSE)
+            i += len(_REPARSE_PATH_MARKER)
         elif path.startswith('["', i):
             try:
                 key, end = _DECODER.raw_decode(path, i + 1)
@@ -40,7 +44,8 @@ def decode_candidate(path):
             i = end + 1
         else:
             return None
-    return tuple(tokens)
+    # A parser hop itself is not a deletable member or array slot.
+    return tuple(tokens) if tokens[-1] != JSON_REPARSE else None
 
 
 def render_path(tokens):
@@ -55,6 +60,8 @@ def render_path(tokens):
             pieces.append(f"[{value}]")
         elif kind == "any_element":
             pieces.append("[*]")
+        elif (kind, value) == JSON_REPARSE:
+            pieces.append(_REPARSE_PATH_MARKER)
         else:
             return None
     return "".join(pieces)
@@ -72,6 +79,20 @@ def _interferes(candidate, observed):
         return (i + 1 == len(candidate) and left[0] == right[0] == "index"
                 and left[1] < right[1])
     return True
+
+
+def _without_reparse(path):
+    return tuple(component for component in path if component != JSON_REPARSE)
+
+
+def _crosses_reparse_boundary(candidate, observed):
+    # A different representation can still access the same property. Compare
+    # the selectors (including index shift), not just the shared carrier.
+    for left, right in zip(candidate, observed):
+        if not _component_matches(left, right):
+            return (JSON_REPARSE in (left, right)
+                    and _interferes(_without_reparse(candidate), _without_reparse(observed)))
+    return False
 
 
 def _same_name(left, right):
@@ -95,7 +116,10 @@ def _has_inventory(inventories, source, column):
                for table, cols in inventories.items())
 
 
-def _candidate_decision(path, demands, parsed):
+_INCOMPLETE_REASON = "没有完整追清最终结果的来源，不能确认可剪。"
+
+
+def _candidate_decision(path, demands, parsed, *, incomplete_reason=_INCOMPLETE_REASON):
     candidate = decode_candidate(path)
     if candidate is None:
         return "UNKNOWN", "无法识别这条 JSON 路径，请使用具体的键名或数组下标。", []
@@ -105,11 +129,23 @@ def _candidate_decision(path, demands, parsed):
                   if any(not r["path"] for r in reads)
                   else "这个路径会影响最终返回的值，或影响哪些记录进入最终结果。")
         return "KEEP", reason, reads
-    gaps = [r for r in demands["gaps"] if _interferes(candidate, r["path"])]
+    if JSON_REPARSE not in candidate:
+        # Preserve historical KEEP for an ordinary path that matches the
+        # reparsed read if its carrier is a native object, without publishing
+        # that flattened spelling as the engine's read or an automatic item.
+        overlaps = [r for r in demands["reads"] if JSON_REPARSE in r["path"]
+                    and _interferes(candidate, _without_reparse(r["path"]))]
+        if overlaps:
+            return "KEEP", "普通路径可能对应再次解析后读取的成员，不能确认可剪。", overlaps
+    uncertain_shape = [r for r in demands["reads"] if _crosses_reparse_boundary(candidate, r["path"])]
+    if uncertain_shape:
+        return "UNKNOWN", "无法确认普通对象路径与再次解析路径是否指向同一成员。", uncertain_shape
+    gaps = [r for r in demands["gaps"] if _interferes(candidate, r["path"])
+            or _crosses_reparse_boundary(candidate, r["path"])]
     if gaps:
         return "UNKNOWN", "这个路径可能被尚未解析清楚的 SQL 或函数使用，不能确认可剪。", gaps
     if not parsed or not demands["complete"]:
-        return "UNKNOWN", "没有完整追清最终结果的来源，不能确认可剪。", []
+        return "UNKNOWN", incomplete_reason, []
     return "PRUNE", "沿最终结果往回追，没有发现该路径会影响返回值或返回的记录。", []
 
 
@@ -119,7 +155,14 @@ def _detail(record):
 
 
 def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping, uses, *, udf_sql=None):
-    parsed_statements, complete = parse_result_statements(sql, dialect, udf_sql=udf_sql)
+    unresolved_settings = []
+    parsed_statements, complete = parse_result_statements(
+        sql, dialect, udf_sql=udf_sql, unresolved_settings=unresolved_settings,
+    )
+    incomplete_reason = _INCOMPLETE_REASON
+    if unresolved_settings:
+        locations = "；".join(f"第 {line} 行 {key}" for line, key in unresolved_settings)
+        incomplete_reason = f"没有完整追清最终结果的来源。其中，以下 SET 配置对剪枝的影响无法核实：{locations}。不能确认可剪。"
     rows, summaries = [], []
     for target in targets:
         source, column = target["source"], target["column"]
@@ -131,7 +174,8 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
                 *_known_paths(inventories, source, column),
                 *(u["path"] for u in uses
                   if _same_name(u.get("source"), source) and _same_name(u.get("column"), column)
-                  and isinstance(u.get("path"), str) and decode_candidate(u["path"])),
+                  and isinstance(u.get("path"), str) and (typed := decode_candidate(u["path"]))
+                  and JSON_REPARSE not in typed),
                 *(path for read in demands["reads"] if read["path"]
                   and (path := render_path(read["path"])) is not None
                   and decode_candidate(path) is not None),
@@ -141,7 +185,9 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
                           "inventory_complete": has_inventory,
                           "note": None if has_inventory else "只检查了从 SQL 查到的键；没有 JSON 键清单可核对。"})
         for path in candidates:
-            status, reason, evidence = _candidate_decision(path, demands, complete)
+            status, reason, evidence = _candidate_decision(
+                path, demands, complete, incomplete_reason=incomplete_reason,
+            )
             rows.append({"source": source, "column": column, "path": path, "status": status,
                          "reason": reason, "evidence": [_detail(r) for r in evidence[:5]]})
     return {"entries": rows, "targets": summaries}

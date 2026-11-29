@@ -76,6 +76,8 @@ _FORMAL_SCALARS = {
 }
 _FORMAL_COLLECTION_ARITY = {exp.DType.ARRAY: 1, exp.DType.MAP: 2}
 _SET = re.compile(r"SET\s+([\w.-]+)\s*=\s*[^;]+", re.I)
+_SET_LOCATION = re.compile(r"SET\s+([A-Za-z0-9_.-]{1,128})\s*=\s*(?=[^\s;])", re.I | re.ASCII)
+_MAX_SET_LOCATIONS = 3
 # These configure resources, execution strategy, or admission of an existing
 # write. Do not admit an entire hive.* or spark.* namespace: ANSI, variable
 # substitution, catalog, case sensitivity, and function resolution are semantic.
@@ -510,6 +512,73 @@ def _normalize_bigint_cast(node, macros, function_bindings):
             call.replace(cast)
 
 
+def _mark_json_text_values(node, sql):
+    for value in node.find_all(exp.JSONExtractScalar, exp.Literal):
+        start, end = value.meta.get("start"), value.meta.get("end")
+        if start is None or end is None:
+            continue
+        raw = sql[start:end + 1]
+        if isinstance(value, exp.Literal):
+            # A double-quoted token can be an identifier in Spark. A
+            # templated value does not certify a stable branch type either.
+            if (value.is_string and raw == "'" + value.this + "'"
+                    and not any(c in value.this for c in ("'", "\\", "\r", "\n", "${", "{{", "{%"))):
+                value.meta["pruning_plain_text_literal"] = True
+        elif (raw.lower() == "get_json_object" and not isinstance(value.parent, exp.Dot)
+                and set(value.args) == {"this", "expression"}):
+            value.meta["pruning_json_text_extraction"] = True
+
+
+
+# Retain only Spark schemas exercised by the bounded non-OUTER row rule.
+# A generic SQLGlot DataType is not validation of a Spark schema string.
+_FIXED_EXPLODE_ARRAY_DDL = re.compile(
+    r"ARRAY\s*<\s*(?:STRING|MAP\s*<\s*STRING\s*,\s*STRING\s*>)\s*>",
+    re.I | re.ASCII,
+)
+_FIXED_EXPLODE_PATH = re.compile(r"\s*,\s*'\$\.([A-Za-z_][A-Za-z0-9_]*)'\s*\)")
+_EXPLODE_ROW_BUILTINS = ("explode", "split", "from_json", "get_json_object")
+
+
+def _original_call_is(node, sql, name):
+    start, end = node.meta.get("start"), node.meta.get("end")
+    return (start is not None and end is not None and not isinstance(node.parent, exp.Dot)
+            and sql[start:end + 1].lower() == name)
+
+
+def _fixed_spark_explode_keys(node, sql):
+    """Nominate an original JSON carrier key, not a transformed array member."""
+    if any(w.args.get("udfs") for w in node.find_all(exp.With)):
+        return
+    for lateral in node.find_all(exp.Lateral):
+        generator = lateral.this
+        if (lateral.args.get("view") is not True or lateral.args.get("outer")
+                or lateral.args.get("cross_apply") or lateral.args.get("ordinality")
+                or len(lateral.alias_column_names) != 1 or type(generator) is not exp.Explode or generator.expressions
+                or not _original_call_is(generator, sql, "explode")):
+            continue
+        array = generator.this
+        if type(array) is exp.RegexpSplit:
+            name, argument_ok = "split", lambda text: text == ","
+        elif type(array) is exp.FromJson:
+            name, argument_ok = "from_json", _FIXED_EXPLODE_ARRAY_DDL.fullmatch
+        else:
+            continue
+        if set(array.args) != {"this", "expression"} or not _original_call_is(array, sql, name):
+            continue
+        literal, read = array.expression, array.this
+        if (not isinstance(literal, exp.Literal) or not literal.meta.get("pruning_plain_text_literal")
+                or not argument_ok(literal.this) or type(read) is not exp.JSONExtractScalar
+                or not read.meta.get("pruning_json_text_extraction")):
+            continue
+        column = read.this
+        if (not isinstance(column, exp.Column) or column.is_star or column.db
+                or (end := column.this.meta.get("end")) is None):
+            continue
+        if key := _FIXED_EXPLODE_PATH.match(sql, end + 1):
+            yield lateral, key[1]
+
+
 def _mark_template_references(node):
     markers = ("${", "{{", "{%")
     # Lexical normalization leaves quoted identifiers unchanged.
@@ -696,13 +765,15 @@ def _unbound_freemarker_sink_is_independent(statement, suffix):
 
 
 def parse_result_statements(
-    sql: str, dialect: str, *, udf_sql: str | None = None
+    sql: str, dialect: str, *, udf_sql: str | None = None,
+    unresolved_settings: list[tuple[int, str]] | None = None,
 ) -> tuple[list[exp.Expression], bool]:
     """Return analyzable output candidates in order, plus completeness.
 
     The caller decides whether an output candidate is transient or terminal.
     Unsupported active statements do not hide recoverable neighboring outputs,
     but they prevent the returned script from proving an absent output path.
+    The optional diagnostic collects only locations and keys, never values.
     """
     spark = dialect.lower() == "spark"
     hive_like = dialect.lower() in {"hive", "spark", "spark2", "databricks"}
@@ -714,11 +785,17 @@ def parse_result_statements(
     except (SqlglotError, ValueError):
         return [], False
     lines = [0] + [match.end() for match in re.finditer("\n", sql)]
+    # Don't describe a setting as active if unrendered control may have
+    # conditionally emitted it. The normal completeness result is unchanged.
+    settings_are_locatable = (unresolved_settings is not None and hive_like
+                              and complete and not _FM_OTHER_CONTROL.search(normalized))
     supplied_macros, external_complete = _read_external_macros(udf_sql, reader, hive_like)
     macros = dict(supplied_macros)
     function_bindings = {}
     complete &= external_complete
     results = []
+    fixed_explode_keys = []
+    rebound_explode_tasks = set()
     pending_drops = []
     routing_scopes = {}
     slices = []
@@ -741,6 +818,7 @@ def parse_result_statements(
             current_task = task
             resource_prelude_open = True
         statement = normalized[start:end].rstrip()
+        unsupported_statement = False
         if fm_sink is not None and fm_sink.literal is None and end <= fm_sink.offset:
             setting = _SET.fullmatch(statement)
             # Other accepted setup can change relation/function bindings. Do
@@ -752,16 +830,23 @@ def parse_result_statements(
             macro = _MACRO.fullmatch(statement) if hive_like else None
             if macro:
                 name = macro[1].lower()
+                if name in _EXPLODE_ROW_BUILTINS:
+                    rebound_explode_tasks.add(task)
                 macros[name] = _read_macro(normalized, start, start + len(statement), reader, lines, macro)
                 complete = complete and macros[name] is not None
                 continue
             drop = _DROP_MACRO.fullmatch(statement) if hive_like else None
             if drop:
-                macros.pop(drop[1].lower(), None)
+                name = drop[1].lower()
+                if name in _EXPLODE_ROW_BUILTINS:
+                    rebound_explode_tasks.add(task)
+                macros.pop(name, None)
                 continue
             registration = _TEMP_FUNCTION.fullmatch(statement) if hive_like else None
             if registration:
                 name = registration[1].lower()
+                if name in _EXPLODE_ROW_BUILTINS:
+                    rebound_explode_tasks.add(task)
                 # A separately supplied body describes this registered function.
                 # An in-script macro is a different binding, and a change of
                 # registered implementation makes a by-name body ambiguous.
@@ -772,7 +857,7 @@ def parse_result_statements(
                 else:
                     macros.pop(name, None)
                 continue
-            if spark and _FUNCTION_DDL.match(statement):
+            if hive_like and _FUNCTION_DDL.match(statement):
                 unresolved_function_ddl = True
             setting = _SET.fullmatch(statement) if hive_like else None
             if setting and _operational_setting(setting, dialect.lower()):
@@ -806,6 +891,14 @@ def parse_result_statements(
             else:
                 supported = False
             if supported:
+                if (dialect.lower() in {"hive", "spark"} and not unresolved_function_ddl
+                        and "get_json_object" not in macros and "get_json_object" not in function_bindings):
+                    _mark_json_text_values(node, sql)
+                if spark and complete and not udf_sql and not unresolved_function_ddl and not any(
+                    name in macros or name in function_bindings for name in _EXPLODE_ROW_BUILTINS
+                ):
+                    fixed_explode_keys.extend((task, lateral, key)
+                                              for lateral, key in _fixed_spark_explode_keys(node, sql))
                 if spark and not unresolved_function_ddl and not any(
                     name in macros or name in function_bindings for name in ("to_json", "named_struct")
                 ):
@@ -838,8 +931,14 @@ def parse_result_statements(
                 results.append(node)
             else:
                 complete = False
+                unsupported_statement = True
         except (SqlglotError, RecursionError):
             complete = False
+            unsupported_statement = True
+        if (unsupported_statement and settings_are_locatable and unresolved_settings is not None
+                and len(unresolved_settings) < _MAX_SET_LOCATIONS
+                and (location := _SET_LOCATION.match(sql, start, end))):
+            unresolved_settings.append((bisect_right(lines, start), location[1]))
     if fm_sink is not None:
         complete &= (len(results) == 1 and results[0].meta.get("pruning_freemarker_sink") is True)
         if complete and fm_sink.literal is None:
@@ -855,4 +954,8 @@ def parse_result_statements(
     for task, first in routing_scopes.items():
         following = [node for node in results[first:] if node.meta["pruning_export_task"] == task]
         complete &= _write_routing_is_independent(following)
+    if complete:
+        for task, lateral, key in fixed_explode_keys:
+            if task not in rebound_explode_tasks:
+                lateral.meta["pruning_fixed_explode_key"] = key
     return results, complete

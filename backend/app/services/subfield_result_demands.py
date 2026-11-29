@@ -19,6 +19,17 @@ from app.services.subfield_branch_guards import (
 )
 
 
+JSON_REPARSE = ("parse", "json")
+_READ_WITHOUT_TEXT_PROOF = "read_without_text_proof"
+_GAP_WITHOUT_TEXT_PROOF = "gap_without_text_proof"
+
+
+def _without_text_proof(mode):
+    # Only new reparse evidence depends on this flag; preserve the existing
+    # direct path/column reads and existing gaps across coercion.
+    return _READ_WITHOUT_TEXT_PROOF if mode in {"read", _READ_WITHOUT_TEXT_PROOF} else _GAP_WITHOUT_TEXT_PROOF
+
+
 def _name(x):
     return str(x or "").strip().replace(chr(96), "").replace('"', "").lower()
 
@@ -222,7 +233,31 @@ class _Walker:
             if not exact:
                 reason = ("unresolved_source_namespace" if DYNAMIC_NAMESPACE in relation.meta
                           else "unqualified_source")
-            self.note(path, evidence, reason, not exact or mode != "read")
+            self.note(path, evidence, reason, not exact or mode not in {"read", _READ_WITHOUT_TEXT_PROOF})
+
+    @staticmethod
+    def _is_plain_text_value(node):
+        node = plain(node)
+        return (node is None or isinstance(node, exp.Null)
+                or isinstance(node, exp.Literal) and node.meta.get("pruning_plain_text_literal")
+                or isinstance(node, exp.JSONExtractScalar) and node.meta.get("pruning_json_text_extraction"))
+
+    def _set_slot_is_text(self, branches, slot):
+        for branch in branches:
+            if not isinstance(branch.expression, exp.Select):
+                return False
+            projections = branch.expression.selects
+            if any(p.is_star for p in projections):
+                return False
+            if isinstance(slot, str):
+                matches = [p for name, p in zip(self.names(branch), projections) if name == slot]
+            elif isinstance(slot, int) and 0 <= slot < len(projections):
+                matches = [projections[slot]]
+            else:
+                return False
+            if len(matches) != 1 or not self._is_plain_text_value(matches[0]):
+                return False
+        return True
 
     def select(self, scope, slot=None, path=(), mode="read", evidence=None, reason="final_projection"):
         key = id(scope), slot, path, mode, reason
@@ -245,6 +280,8 @@ class _Walker:
                 slot, mode = None, "gap"
             if query.args.get("by_name") and slot is not None:
                 slot = self.names(scope)[slot] if isinstance(slot, int) and 0 <= slot < len(self.names(scope)) else None
+            if path and not self._set_slot_is_text(branches, slot):
+                mode = _without_text_proof(mode)
             for branch in branches:
                 self.select(branch, slot, path, mode, evidence, reason)
             return
@@ -457,6 +494,38 @@ class _Walker:
     def json_tuple(call):
         return isinstance(call, exp.Anonymous) and call.name.lower() == "json_tuple"
 
+    def _fixed_explode_row_control(self, scope, mode):
+        lateral = scope.expression
+        if (key := lateral.meta.get("pruning_fixed_explode_key")) is None:
+            return False
+        read = lateral.this.this.this
+        column = read.this
+        path, exact = _tokens(read.expression)
+        if not exact or path != (("key", key),):
+            return False
+        visible, certain_order = self.lateral_prefix(scope)
+        if not certain_order:
+            return False
+        name = _name(column.name)
+        if column.table:
+            source = self.sources(scope.parent).get(_name(column.table))
+            if not any(source is relation for relation in visible):
+                return False
+        else:
+            bindings = [relation for relation in visible if self.can_bind(relation, name) is not False]
+            source = bindings[0] if len(bindings) == 1 else None
+        if not isinstance(source, exp.Table) or self.can_bind(source, name) is False:
+            return False
+        columns, complete = self.schemas.get(_table(source), (set(), False))
+        # The pruning target is usually itself positive evidence to can_bind;
+        # it cannot override a complete source schema excluding the column.
+        if complete and name not in columns:
+            return False
+        # Ordinary explode emits zero rows for a null array, unlike OUTER.
+        # Only the original extractor can witness this row-count dependency.
+        self.relation(source, name, path, mode, read, "inner_explode_row_control")
+        return True
+
     def rows(self, scope, mode="read"):
         key = id(scope), mode
         if key in self.rows_seen:
@@ -467,7 +536,7 @@ class _Walker:
             self.note((), query, "ambiguous_relation_scope", True)
             return
         if isinstance(query, exp.Lateral):
-            if not self.json_tuple(query.this):
+            if not self.json_tuple(query.this) and not self._fixed_explode_row_control(scope, mode):
                 self.value(query.this, scope, (), "opaque", None, "lateral_row_control")
             return
         if isinstance(query, exp.UDTF):
@@ -523,7 +592,8 @@ class _Walker:
                 for relation in self.sources(scope).values():
                     self.relation(relation, None, (), "gap", join, "unsupported_natural_join")
 
-    def extract(self, value, field, scope, path, mode, evidence, reason, alias_first=False, key_literal=False):
+    def extract(self, value, field, scope, path, mode, evidence, reason, alias_first=False,
+                key_literal=False, json_text_result=False):
         if key_literal:
             tokens, exact = (((("key", field.this),), True)
                              if isinstance(field, exp.Literal) and field.is_string else ((), False))
@@ -534,7 +604,13 @@ class _Walker:
             # index into that result is not an index into the input array.
             self.value(value, scope, tokens, "gap", evidence, "wildcard_result_shape", alias_first)
         elif exact:
-            self.value(value, scope, tokens + path, mode, evidence, reason, alias_first)
+            # A downstream JSON path on a proven text extraction parses its
+            # result again; it does not traverse the original JSON object.
+            if path and json_text_result and mode in {_READ_WITHOUT_TEXT_PROOF, _GAP_WITHOUT_TEXT_PROOF}:
+                self.value(value, scope, tokens, "gap", evidence, "json_text_coercion", alias_first)
+                return
+            boundary = (JSON_REPARSE,) if path and json_text_result else ()
+            self.value(value, scope, tokens + boundary + path, mode, evidence, reason, alias_first)
         else:
             self.value(value, scope, tokens, "gap", evidence, "dynamic_json_key", alias_first)
             self.value(field, scope, (), mode, None, "dynamic_json_key", alias_first)
@@ -639,7 +715,8 @@ class _Walker:
             for child in node.iter_expressions():
                 self.value(child, scope, (), mode, evidence, reason, alias_first, guards)
         elif isinstance(node, (exp.JSONExtract, exp.JSONExtractScalar)):
-            self.extract(node.this, node.expression, scope, path, mode, evidence or node, reason, alias_first)
+            self.extract(node.this, node.expression, scope, path, mode, evidence or node, reason, alias_first,
+                         json_text_result=node.meta.get("pruning_json_text_extraction", False))
         elif isinstance(node, (exp.FromJson, exp.JSONFormat, exp.ParseJSON)):
             # SQL serialization can validate, normalize, omit, and reorder
             # fields. Do not push an output path through as an input path or
@@ -671,12 +748,18 @@ class _Walker:
             # Simple CASE operands and default arms keep existing behavior.
             self.value(node.this, scope, (), mode, evidence, reason, alias_first)
             searched = node.this is None
-            for branch in node.args.get("ifs") or ():
+            arms = node.args.get("ifs") or ()
+            default = node.args.get("default")
+            value_mode = mode
+            if path and not all(self._is_plain_text_value(part) for part in
+                                [*(arm.args.get("true") for arm in arms), default]):
+                value_mode = _without_text_proof(mode)
+            for branch in arms:
                 self.value(branch.this, scope, (), mode, evidence, reason, alias_first,
                            infer_guards=searched and not path)
-                self.value(branch.args.get("true"), scope, path, mode, evidence, reason, alias_first,
-                           guards=guards_in(branch.this) if searched and not path else ())
-            self.value(node.args.get("default"), scope, path, mode, evidence, reason, alias_first)
+                self.value(branch.args.get("true"), scope, path, value_mode, evidence, reason,
+                           alias_first, guards=guards_in(branch.this) if searched and not path else ())
+            self.value(default, scope, path, value_mode, evidence, reason, alias_first)
         elif isinstance(node, exp.Window):
             for child in node.iter_expressions():
                 self.value(child, scope, (), mode, evidence, reason, alias_first)
