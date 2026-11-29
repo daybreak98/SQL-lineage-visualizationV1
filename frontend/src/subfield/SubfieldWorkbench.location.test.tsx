@@ -65,7 +65,7 @@ async function checkReceipt(uses: RecordRow[], status = 'OBSERVED', sql = receip
   const mock = vi.mocked(analyzeSubfieldSql).mockImplementation(async request => ({
     uses, unknowns: [], mappings: [{ statement: 1, scope: '1:1', slot: 1, root: true, output: 'x', inputs: [projected] },
       { statement: 1, scope: '1:1', slot: 2, root: true, output: 'original', inputs: [original] }],
-    ...(request.candidate_keys ? { review: { candidate_assessment: { entries: [
+    ...(request.candidate_keys ? { review: { status: 'REVIEW_ONLY', protected_outputs: request.protected_outputs, unmatched_protected_outputs: [], candidate_assessment: { entries: [
       { source: 'demo.events', column: 'j', key, status },
     ] } } } : {}),
   }));
@@ -141,4 +141,54 @@ it('keeps SELECT and WHERE positions navigable without attributing aggregate pat
   expect(await screen.findByTestId('editor-selection')).toHaveTextContent("2:28 '$.sku'");
   expect(receipt.getByText('暂不能判断')).toBeVisible();
   expect(mock).toHaveBeenCalledTimes(2);
+});
+
+it('A-10 separates the same SQL read from the selected output and clears the receipt anchor on scope change', async () => {
+  const sql = "SELECT get_json_object(t.j,'$.alpha') AS alpha_out, get_json_object(t.j,'$.beta') AS beta_out FROM demo.events t";
+  const alpha = read('j', '$.alpha', false), beta = read('j', '$.beta', false);
+  const sites = [alpha, beta].map(row => {
+    const literal = "'" + row.path + "'", start = sql.indexOf(literal);
+    return { ...row, json_path_position: { start, end: start + literal.length } };
+  });
+  const port = (slot: number) => ({ statement: 1, scope: '1:1', slot });
+  const mock = vi.mocked(analyzeSubfieldSql).mockImplementation(async request => ({
+    uses: sites, unknowns: [],
+    mappings: [alpha, beta].map((row, i) => ({ ...port(i + 1), root: true, output: (i ? 'beta' : 'alpha') + '_out', inputs: [row] })),
+    ...(request.candidate_keys && { review: {
+      status: 'REVIEW_ONLY', protected_outputs: request.protected_outputs, unmatched_protected_outputs: [],
+      candidate_assessment: { entries: [{ source: 'demo.events', column: 'j',
+        key: request.candidate_keys[0].keys[0],
+        status: request.candidate_keys[0].keys[0] === 'alpha' ? 'OBSERVED' : 'NOT_OBSERVED_NEEDS_VALIDATION' }] },
+      observed_path_demands: { by_protected_output: (request.protected_outputs ?? []).map(out => ({
+        ...sites[out.slot - 1], protected_output: out,
+      })) },
+    } }),
+  }));
+  render(<SubfieldWorkbench />);
+  fireEvent.click(screen.getByRole('button', { name: '编辑 SQL 原文' }));
+  fireEvent.change(await screen.findByRole('textbox', { name: '输入 SQL' }), { target: { value: sql } });
+  fireEvent.click(screen.getByRole('button', { name: '分析 SQL' }));
+  await screen.findByText(/服务结果 ·/);
+  fireEvent.change(screen.getByRole('textbox', { name: 'JSON 路径' }), { target: { value: '$.alpha' } });
+  fireEvent.click(screen.getByText(/^检查范围：/));
+  const alphaBox = screen.getByRole('checkbox', { name: /^alpha_out/ }), betaBox = screen.getByRole('checkbox', { name: /^beta_out/ });
+  const check = async () => {
+    fireEvent.click(screen.getByRole('button', { name: '检查键' }));
+    return within(await screen.findByRole('region', { name: '键检查回执' }));
+  };
+  fireEvent.click(alphaBox);
+  const outside = await check();
+  expect(outside.getByText(/本次保护输出：beta_out/)).toBeVisible();
+  expect(outside.getByText(/尚未确认流向所选输出/)).toBeVisible();
+  expect(outside.queryByText(/所选输出已证读点/)).not.toBeInTheDocument();
+  fireEvent.click(outside.getByRole('button', { name: '查看此键的读取证据' }));
+  expect(await screen.findByTestId('editor-selection')).toHaveTextContent("'$.alpha'");
+  expect(mock.mock.lastCall?.[0].protected_outputs).toEqual([port(2)]);
+  fireEvent.click(alphaBox);
+  expect(screen.queryByTestId('editor-selection')).not.toBeInTheDocument();
+  expect(screen.queryByRole('region', { name: '键检查回执' })).not.toBeInTheDocument();
+  fireEvent.click(betaBox);
+  expect((await check()).getByText(/所选输出已证读点：alpha_out/)).toBeVisible();
+  fireEvent.change(screen.getByRole('textbox', { name: 'JSON 路径' }), { target: { value: '$.missing' } });
+  expect((await check()).getByText('在所选范围未观察到')).toBeVisible();
 });

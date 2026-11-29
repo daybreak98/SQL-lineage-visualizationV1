@@ -14,14 +14,15 @@ const data = { uses: [{ ...source, kind: 'EXTRACT', role: 'VALUE' }],
 const key = { source: 'src', column: 'j', key: 'b' };
 
 it('keeps partial facts, selected output proof and the explicit key decision independent', async () => {
+  const checkedScope = { status: 'REVIEW_ONLY', protected_outputs: [{ statement: 1, scope: '1:1', slot: 1 }], unmatched_protected_outputs: [] };
   const incomplete = { ...data, coverage: { parsed: true, analysis_status: 'ANALYSIS_INCOMPLETE' },
     opaque_call_arguments: [{ operation: 'OPAQUE_CALL_ARGUMENT' }],
     unknowns: [{ code: 'UNSUPPORTED_JSON_PATH' }, { code: 'UNBOUND_COLUMN' }] };
   const mock = vi.mocked(analyzeSubfieldSql).mockResolvedValueOnce(incomplete)
-    .mockResolvedValueOnce({ ...incomplete, review: { path_demand_status: 'ANALYSIS_INCOMPLETE',
+    .mockResolvedValueOnce({ ...incomplete, review: { ...checkedScope, path_demand_status: 'ANALYSIS_INCOMPLETE',
       candidate_assessment: { entries: [], reason: 'ANALYSIS_INCOMPLETE' } } })
     .mockResolvedValueOnce({ ...data, coverage: { parsed: true, analysis_status: 'JSON_USE_OBSERVED' } })
-    .mockResolvedValueOnce({ ...data, review: { path_demand_status: 'OBSERVED',
+    .mockResolvedValueOnce({ ...data, review: { ...checkedScope, path_demand_status: 'OBSERVED',
       candidate_assessment: { entries: [{ ...key, status: 'NOT_OBSERVED_NEEDS_VALIDATION' }] } } });
   render(<SubfieldWorkbench />);
   const tryExample = () => fireEvent.click(screen.getByRole('button', { name: '试用示例' }));
@@ -44,7 +45,7 @@ it('keeps partial facts, selected output proof and the explicit key decision ind
   expect(summary().queryByText('所选输出：普通路径证明未完成')).not.toBeInTheDocument();
   check();
   expect(await summary().findByText(/每个所选输出均已取得普通路径读取证据/)).toBeVisible();
-  expect(summary().getByText('本次未见读取')).toBeVisible();
+  expect(summary().getByText('在所选范围未观察到')).toBeVisible();
   expect(summary().getByText(/可作为待核查的剪枝候选/)).toBeVisible();
   expect(mock).toHaveBeenCalledTimes(4);
 });

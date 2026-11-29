@@ -33,7 +33,7 @@ const receipt = async () => within(await screen.findByRole('region', { name: '�
 
 it('locates the verified SELECT and WHERE separately while keeping UNKNOWN; rejects a mismatched proof', async () => {
   const mock = await analyze();
-  mock.mockResolvedValueOnce({ ...fixture.analysis, review: fixture.review });
+  mock.mockResolvedValueOnce({ ...fixture.analysis, review: { ...fixture.review, unmatched_protected_outputs: [] } });
   key('$.a');
   check();
   const panel = await receipt();
@@ -47,14 +47,14 @@ it('locates the verified SELECT and WHERE separately while keeping UNKNOWN; reje
   expect(mock).toHaveBeenCalledTimes(2);
   key('$.absent');
   expect(screen.queryByTestId('sql-anchor')).not.toBeInTheDocument();
-  mock.mockResolvedValueOnce({ ...fixture.analysis, review: fixture.review });
+  mock.mockResolvedValueOnce({ ...fixture.analysis, review: { ...fixture.review, unmatched_protected_outputs: [] } });
   check();
   expect((await receipt()).queryByRole('button', { name: '定位 WHERE 谓词' })).not.toBeInTheDocument();
 });
 
 it('only explains source case for the exact UNKNOWN key entry, including old reviews without a proof', async () => {
   const mock = await analyze();
-  const response = (entries: unknown[]) => ({ ...fixture.analysis, review: { candidate_assessment: {
+  const response = (entries: unknown[]) => ({ ...fixture.analysis, review: { status: 'REVIEW_ONLY', protected_outputs: fixture.review.protected_outputs, unmatched_protected_outputs: [], candidate_assessment: {
     status: 'UNKNOWN', entries,
   } } });
   const match = { source: 'toy.events', column: 'payload', key: 'a' };
@@ -75,6 +75,6 @@ it('only explains source case for the exact UNKNOWN key entry, including old rev
   mock.mockResolvedValueOnce(response([{ ...match, status: 'OBSERVED', reason: mismatch }]));
   check();
   const panel = await receipt();
-  expect(panel.getByText('已看到读取')).toBeVisible();
+  expect(panel.getByText(/尚未确认流向所选输出/)).toBeVisible();
   expect(panel.queryByText(/尚未确认是否同一数据源/)).not.toBeInTheDocument();
 });

@@ -274,7 +274,10 @@ it('checks an ad-hoc key with exact request identity and never borrows observati
   const root = (slot: number, output: string) => ({ statement: 1, scope: '1:1', slot, root: true, output, inputs: [origin] });
   const mock = vi.mocked(analyzeSubfieldSql).mockImplementation(async request => ({
     uses: [origin, origin], mappings: [root(1, 'kind'), root(2, 'raw')], unknowns: [],
-    ...(request.candidate_keys ? { review: { candidate_assessment: { status: 'UNKNOWN', entries: [
+    ...(request.candidate_keys ? { review: { status: 'REVIEW_ONLY', protected_outputs: request.protected_outputs, unmatched_protected_outputs: [],
+      observed_path_demands: { by_protected_output: [{ source: 'lab.events', column: 'j',
+        path_tokens: [{ kind: 'key', value: 'kind' }], protected_output: root(1, 'kind') }] },
+      candidate_assessment: { status: 'UNKNOWN', entries: [
       { source: 'other.events', column: 'j', key: 'kind', status: 'OBSERVED' },
       { source: 'lab.events', column: 'j', key: request.candidate_keys[0].keys[0], status:
         request.protected_outputs?.length === 2 ? 'UNKNOWN' : request.candidate_keys[0].keys[0] === 'kind' ? 'OBSERVED' : 'NOT_OBSERVED_NEEDS_VALIDATION' },
@@ -303,7 +306,7 @@ it('checks an ad-hoc key with exact request identity and never borrows observati
   expect(result()).not.toHaveTextContent('raw（语句');
   fireEvent.change(path, { target: { value: 'absent' } });
   check();
-  await waitFor(() => expect(result()).toHaveTextContent('本次未见读取'));
+  await waitFor(() => expect(result()).toHaveTextContent('在所选范围未观察到'));
   expect(result()).toHaveTextContent('键是否存在、修改是否有影响仍需核对');
   fireEvent.change(path, { target: { value: '$.kind.nested' } });
   check();
@@ -313,7 +316,7 @@ it('checks an ad-hoc key with exact request identity and never borrows observati
   const literal = screen.getByRole('textbox', { name: 'JSON 顶层键名' });
   fireEvent.change(literal, { target: { value: ' $.名字.😀 ' } });
   check();
-  await waitFor(() => expect(result()).toHaveTextContent('本次未见读取'));
+  await waitFor(() => expect(result()).toHaveTextContent('在所选范围未观察到'));
   expect(mock.mock.lastCall?.[0].candidate_keys).toEqual([{ source: 'lab.events', column: 'j', keys: [' $.名字.😀 '] }]);
   fireEvent.click(screen.getByRole('button', { name: '检查空键' }));
   await waitFor(() => expect(result()).toHaveTextContent('空键'));
@@ -332,10 +335,12 @@ it('keeps the SQL count separate from key review and submits only visibly checke
   const mock = vi.mocked(analyzeSubfieldSql).mockImplementation(async request => ({
     uses: [input], unknowns: [],
     mappings: [{ ...hit, root: true, output: 'hit', inputs: [input] }, { ...whole, root: true, output: 'whole' }],
-    ...(request.candidate_keys ? { review: request.protected_outputs?.length === 2 ? {
+    ...(request.candidate_keys ? { review: {
+      status: 'REVIEW_ONLY', protected_outputs: request.protected_outputs, unmatched_protected_outputs: [],
+      ...(request.protected_outputs?.length === 2 ? {
       candidate_assessment: { entries: [], reason: 'PROTECTED_WHOLE_CARRIER' },
       findings: [{ decision: 'RETAIN_WHOLE', protected_output: whole }],
-    } : { candidate_assessment: { entries: [{ source: 'src', column: 'j', key: 'b', status: 'NOT_OBSERVED_NEEDS_VALIDATION' }] } } } : {}),
+    } : { candidate_assessment: { entries: [{ source: 'src', column: 'j', key: 'b', status: 'NOT_OBSERVED_NEEDS_VALIDATION' }] } }) } } : {}),
   }));
   const { container } = render(<SubfieldWorkbench />);
   fireEvent.click(screen.getByRole('button', { name: '试用示例' }));
@@ -355,7 +360,7 @@ it('keeps the SQL count separate from key review and submits only visibly checke
   await waitFor(() => expect(result()).toHaveTextContent('暂不能判断'));
   expect(result()).toHaveTextContent('整列依赖');
   expect(result()).toHaveTextContent('涉及输出：whole');
-  expect(result()).toHaveTextContent('本次检查范围：全部 2 个输出');
+  expect(result()).toHaveTextContent('本次保护输出：全部 2 个输出');
   expect(mock.mock.lastCall?.[0].protected_outputs).toEqual([hit, whole]);
   fireEvent.click(wholeBox);
   expect(all).toBePartiallyChecked();
@@ -363,7 +368,7 @@ it('keeps the SQL count separate from key review and submits only visibly checke
   expect(screen.getByText(/此前结果已失效/)).toBeVisible();
   expect(result()).toBeNull();
   fireEvent.click(check);
-  await waitFor(() => expect(result()).toHaveTextContent('本次未见读取'));
+  await waitFor(() => expect(result()).toHaveTextContent('在所选范围未观察到'));
   expect(mock.mock.lastCall?.[0].protected_outputs).toEqual([hit]);
   fireEvent.click(hitBox);
   expect(summary).toHaveTextContent('尚未选择输出（0 / 2）');

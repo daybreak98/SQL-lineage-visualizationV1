@@ -19,7 +19,7 @@ import { LongSqlExcerpt } from './LongSqlExcerpt';
 import { createSQLPositionIndex } from './sqlPositionIndex';
 import { jsonReadLocation, preferredJsonReadLocation } from './jsonReadLocation';
 import type { PathItem, Port, Position, RecordRow, Result } from './contract';
-import { analysisStatusText, checkLabels, jsonBranches, keyCheck, keyCheckReason, knownAnalysisReasons, literalKey, outputId, outputLabel, pathDemandText, reviewBoundary, summarizePaths } from './taskSummary';
+import { analysisStatusText, candidateDemandOutputs, checkLabels, jsonBranches, keyCheck, keyCheckReason, knownAnalysisReasons, literalKey, outputId, outputLabel, pathDemandText, reviewBoundary, sameReviewScope, summarizePaths } from './taskSummary';
 import type { Candidate, CheckState, Output } from './taskSummary';
 import { readCandidateProof, type CandidateProof } from './candidateProof';
 import { TwoStepEvidence } from './TwoStepEvidence';
@@ -57,14 +57,14 @@ const examples: Example[] = [
     excerpt: archiveEvidence.r24, note: '合成 HQL 片段：分别定位函数及查键。'},
 ];
 type ReadTarget = NonNullable<ReturnType<typeof preferredJsonReadLocation>>;
-type Check = { status: CheckState; path: string; ports: Output[]; message: string; candidate?: Candidate; proof?: CandidateProof | null };
+type Check = { status: CheckState; path: string; ports: Output[]; message: string; candidate?: Candidate; proof?: CandidateProof | null; observedOutputs?: Output[] };
 const checkCopy: Record<CheckState, string> = {
-  observed: '在本次 SQL 中找到与此键重叠的读取；此结论不能证明每个所选输出都依赖此键。',
-  'not-observed': '在本次 SQL 和所列输出范围下未见与此键重叠的读取。键是否存在、修改是否有影响仍需核对。',
+  observed: '只确认列出的输出，不外推其他输出。',
+  'not-observed': '可作为待核查的剪枝候选。键是否存在、修改是否有影响仍需核对；不提供删除授权。',
   unknown: '服务没有提供可确认的逐键结果。请核对源字段、输出范围和未决记录。',
 };
-function PathChip({ state }: { state: CheckState }) {
-  return <span className="j-path-chip" data-status={state}>{checkLabels[state]}</span>;
+function PathChip({ state, label }: { state: CheckState; label?: string }) {
+  return <span className="j-path-chip" data-status={state}>{label ?? checkLabels[state]}</span>;
 }
 const roleNames: Record<string, string> = { VALUE: '输出值依赖', CONDITION: '条件依赖', CARRIER: '载体传递', STRUCTURE: '结构依赖', RELATIONAL: '关系依赖', REPRESENTATION: '原始表示依赖' };
 const pathLabel = ({ input }: PathItem) => `${input.source} · ${input.column} · ${input.path}`;
@@ -353,6 +353,7 @@ export default function SubfieldWorkbench() {
   function invalidateReview() {
     revision.current++;
     setReview(null); setReviewSnapshot(null); setCheck(null); setPathProof(null); setDownloadError(''); setDownloading(false);
+    if (picked?.receiptTarget) setSelected(null);
     setPicked(value => value?.fromReview ? null : value);
     setReviewStatus('尚未执行高级核查。');
     if (receiptLocation.current) { receiptLocation.current = false; setLocation(null); }
@@ -381,15 +382,23 @@ export default function SubfieldWorkbench() {
       const proof = candidate ? await readCandidateProof(analysisSnapshot, captured, candidate, positionIndex) : null;
       if (issued !== revision.current) return;
       const hasReview = response.review !== null && typeof response.review === 'object' && !Array.isArray(response.review);
-      if (hasReview) setReviewSnapshot(captured);
-      setReview(hasReview ? response.review : null);
-      setPathProof(pathDemandText(response.review));
+      const scoped = candidate ? sameReviewScope(response.review, ports) : hasReview;
+      if (scoped || candidate) setReviewSnapshot(captured);
+      setReview(scoped ? response.review : null);
+      setPathProof(pathDemandText(scoped ? response.review : null));
       if (assessment && candidate) {
-        const status = keyCheck(response.review, candidate);
-        const reason = status === 'unknown' ? keyCheckReason(response.review, assessment.ports, candidate) : undefined;
-        setCheck({ ...assessment, status, message: reason || checkCopy[status], proof });
+        const verdict = scoped ? keyCheck(response.review, candidate) : 'unknown';
+        const observedOutputs = candidateDemandOutputs(response.review, assessment.ports, candidate);
+        const status = (verdict === 'observed' && !observedOutputs.length && !proof) ||
+          (verdict === 'not-observed' && (observedOutputs.length || proof)) ? 'unknown' : verdict;
+        const reason = !scoped ? '本次回件未确认所选保护输出。'
+          : verdict === 'observed' && status === 'unknown' ? '本次 SQL 有匹配读取，尚未确认流向所选输出。'
+          : status === 'unknown' ? keyCheckReason(response.review, assessment.ports, candidate) : undefined;
+        setCheck({ ...assessment, status, message: reason || checkCopy[status], proof: scoped ? proof : null, observedOutputs });
       }
-      setReviewStatus(hasReview ? (candidate ? '服务键检查记录' : '服务评审记录') : '该次响应未提供评审；可下载本次分析证据。');
+      setReviewStatus(scoped ? (candidate ? '服务键检查记录' : '服务评审记录')
+        : candidate ? '本次未取得与所选范围一致的评审；可下载本次请求与原回件。'
+          : '该次响应未提供当前范围的评审；可下载本次分析证据。');
     } catch (exception) {
       if (issued === revision.current) {
         setPathProof(pathDemandText(null));
@@ -451,7 +460,9 @@ export default function SubfieldWorkbench() {
   const selectedOutputsForPath = selected ? task.byPath.get(selected.id) ?? [] : [];
   const readLocation = picked?.receiptTarget ?? preferredJsonReadLocation(selected?.uses ?? [], positionIndex);
   const checkedCandidate = check?.candidate;
-  const matchingReads = checkedCandidate ? task.branches.flatMap(path => {
+  const receiptBranches = useMemo(() => reviewSnapshot?.request.candidate_keys?.length
+    ? jsonBranches(pathTree(physicalReadView(normalize(reviewSnapshot.rawResponse)))) : [], [reviewSnapshot]);
+  const matchingReads = checkedCandidate ? receiptBranches.flatMap(path => {
     const { source, column, key } = checkedCandidate;
     const top = path.input.path_tokens?.[0];
     return path.input.source === source && path.input.column === column && top?.kind === 'key' && top.value === key
@@ -596,8 +607,9 @@ export default function SubfieldWorkbench() {
         {!check && <p role="status" className="j-scope">{keyChecking ? '键检查：检查中' : rangeChanged
           ? '键检查：范围已改变，请重新检查。此前结果已失效。' : '键检查：尚未检查'}</p>}
         {check && <section className="j-path-result" aria-label="键检查回执">
-          <div role="status">键检查：<PathChip state={check.status} /> <strong>{check.candidate && `${check.candidate.source} · ${check.candidate.column} · `}{check.path || '未输入路径'}</strong> · {check.message}</div>
-          {check.status === 'not-observed' && <p className="j-scope">此键可作为待核查的剪枝候选。键是否存在、行集与修改影响仍需验证。</p>}
+          <p className="j-scope">本次保护输出：{allSelected ? `全部 ${check.ports.length} 个输出 · ` : ''}{check.ports.map(outputLabel).join('、')}</p>
+          <div role="status">键判定：<PathChip state={check.status} label={check.status === 'not-observed' ? '在所选范围未观察到' : undefined} /> <strong>{check.candidate && `${check.candidate.source} · ${check.candidate.column} · `}{check.path || '未输入路径'}</strong> · {check.message}</div>
+          {!!check.observedOutputs?.length && <p className="j-scope">所选输出已证读点：{check.observedOutputs.map(outputLabel).join('、')}</p>}
           {check.proof && check.candidate && <ul className="j-scope">
             <li>{`输出 ${outputLabel(check.ports[0])} 的 SELECT 读取了 ${check.proof.path}，与键 ${JSON.stringify(check.candidate.key)} 重叠。`}
               {check.proof.valuePosition && <button type="button" className="btn"
@@ -608,8 +620,9 @@ export default function SubfieldWorkbench() {
                 onClick={() => locateCandidateProof(check.proof?.predicate)}>定位 WHERE 谓词</button>}
             </li>
           </ul>}
-          <p className="j-scope">本次检查范围：{allSelected ? `全部 ${check.ports.length} 个输出 · ` : ''}{check.ports.map(outputLabel).join('、')}</p>
-          {check.candidate && <>
+
+          {check.candidate && reviewSnapshot && <section aria-label="本次 SQL 读点">
+            <p className="j-scope"><strong>本次 SQL 读点</strong> · 不等于所选输出的依赖</p>
             {!receiptReads.length ? <p className="j-scope">本次没有可定位的读取证据：{matchingReads.length
               ? '匹配的读取记录没有有效的 SQL 位置。' : '当前 SQL 分析没有提供此源表、列和顶层键的匹配读取记录。'}
               {surface === 'json' && selected && ' 右侧分支可单独浏览。'}</p> : <>
@@ -631,7 +644,7 @@ export default function SubfieldWorkbench() {
                       （{item.kind === 'literal' ? '路径' : '调用'}） · 输出流向待确认</button>;
                   })}</div></>}
             </>}
-          </>}
+          </section>}
           {check.status === 'unknown' && check.candidate && <>
             {unknownCount === 0 && <p className="j-scope">SQL 分析待确认项为 0，仅表示本次分析没有报告待确认项；不代表键检查通过。行集、键是否存在及修改影响仍未验证。</p>}
             <div className="actions">

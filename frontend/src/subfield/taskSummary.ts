@@ -133,3 +133,30 @@ export function keyCheckReason(review: unknown, ports: Output[] = [], candidate?
     case 'PROTECTED_OUTPUTS_UNSPECIFIED': return '服务未确认所检查的输出，请检查范围后重试。';
   }
 }
+
+/** A protected conclusion must belong to exactly the slots submitted in this request. */
+export function sameReviewScope(review: unknown, ports: readonly Port[]) {
+  if (!review || typeof review !== 'object' || !ports.length) return false;
+  const returned = review as RecordRow;
+  const same = (row: unknown, port: Port) => {
+    if (!row || typeof row !== 'object') return false;
+    const item = row as RecordRow;
+    return item.statement === port.statement && item.scope === port.scope && item.slot === port.slot;
+  };
+  const roots = returned.protected_outputs;
+  return returned.status === 'REVIEW_ONLY' && Array.isArray(returned.unmatched_protected_outputs) &&
+    !returned.unmatched_protected_outputs.length && Array.isArray(roots) && roots.length === ports.length &&
+    ports.every(port => roots.filter(row => same(row, port)).length === 1);
+}
+
+export function candidateDemandOutputs(review: unknown, ports: readonly Output[], candidate: Candidate) {
+  if (!sameReviewScope(review, ports)) return [];
+  const demands = ((review as RecordRow).observed_path_demands as RecordRow | undefined)?.by_protected_output;
+  if (!Array.isArray(demands)) return [];
+  return ports.filter(port => demands.some(demand => {
+    const out = demand?.protected_output;
+    const top = demand?.path_tokens?.[0];
+    return out?.statement === port.statement && out.scope === port.scope && out.slot === port.slot &&
+      demand.source === candidate.source && demand.column === candidate.column && top?.kind === 'key' && top.value === candidate.key;
+  }));
+}
