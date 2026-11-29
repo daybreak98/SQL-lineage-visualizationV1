@@ -15,6 +15,8 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.tokens import TokenType
 
+from app.services.subfield_template_relations import mark_table_templates
+
 
 _WORD = r"[A-Za-z_][A-Za-z_0-9]*"
 _DB_TEMPLATE = re.compile(r"""\$\{\s*db\s*\[\s*(['"])([A-Za-z_][A-Za-z_0-9]*)\1\s*\]\s*\}""")
@@ -466,11 +468,13 @@ def _normalize_bigint_cast(node, macros, function_bindings):
             call.replace(cast)
 
 
-def _mark_template_paths(node):
-    complete = True
+def _mark_template_references(node):
+    markers = ("${", "{{", "{%")
+    # Lexical normalization leaves quoted identifiers unchanged.
+    complete = mark_table_templates(node)
     for part in node.find_all(exp.JSONExtractScalar, exp.JSONExtract, exp.JSONValue):
         path = part.expression
-        if path and any(marker in path.sql() for marker in ("${", "{{", "{%")):
+        if path and any(marker in path.sql() for marker in markers):
             part.set("expression", exp.Placeholder())
             complete = False
     return complete
@@ -758,7 +762,7 @@ def parse_result_statements(
                     node, expanded = _expand_macros(node, macros, reader)
                     complete &= expanded
                     _normalize_bigint_cast(node, macros, function_bindings)
-                complete &= _mark_template_paths(node)
+                complete &= _mark_template_references(node)
                 node.meta["pruning_export_task"] = task
                 if fm_sink is not None and start <= fm_sink.offset < end:
                     table = _insert_table(node)

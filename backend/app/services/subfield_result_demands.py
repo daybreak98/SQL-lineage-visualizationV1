@@ -6,6 +6,8 @@ from sqlglot.errors import OptimizeError, SqlglotError
 from sqlglot.jsonpath import parse as parse_path
 from sqlglot.optimizer.scope import Scope, build_scope
 
+from app.services.subfield_template_relations import DYNAMIC_NAMESPACE, possibly_names_source
+
 from app.services.subfield_branch_guards import (
     carries_guards,
     conjunction,
@@ -169,6 +171,8 @@ class _Walker:
         return {_name(k): self.links.get(id(s), s) for k, s in relations.items()}
 
     def target_match(self, table):
+        if (parts := table.meta.get(DYNAMIC_NAMESPACE)) is not None:
+            return -1 if possibly_names_source(parts, self.target) else 0
         other = _table(table)
         if other == self.target or ("." not in self.target and other.rsplit(".", 1)[-1] == self.target):
             return -1 if self.ambiguous_target else 1
@@ -214,7 +218,10 @@ class _Walker:
             self.select(relation, slot, path, mode, evidence, reason)
         elif (slot is None or slot == self.column) and self.target_match(relation):
             exact = self.target_match(relation) == 1
-            self.note(path, evidence, reason if exact else "unqualified_source", not exact or mode != "read")
+            if not exact:
+                reason = ("unresolved_source_namespace" if DYNAMIC_NAMESPACE in relation.meta
+                          else "unqualified_source")
+            self.note(path, evidence, reason, not exact or mode != "read")
 
     def select(self, scope, slot=None, path=(), mode="read", evidence=None, reason="final_projection"):
         key = id(scope), slot, path, mode, reason
@@ -471,8 +478,10 @@ class _Walker:
             elif self.target_match(relation):
                 if self.target_match(relation) == 1:
                     self.found = True
-                else:
+                elif DYNAMIC_NAMESPACE not in relation.meta:
                     self.note((), relation, "unqualified_source", True)
+                # Modeled dynamic inputs only contribute a gap if an actual
+                # value or row control is traced to them via relation().
         for branch in self.branches(scope):
             self.rows(branch, mode)
         if query.args.get("distinct") or isinstance(query, (exp.Except, exp.Intersect)):
