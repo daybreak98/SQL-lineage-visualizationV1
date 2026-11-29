@@ -1,0 +1,104 @@
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+_NESTED = "SELECT get_json_object(get_json_object(e.payload,'$.nested'),'$.k') FROM db.events e"
+_DIRECT = "SELECT get_json_object(e.payload,'$.nested.k') FROM db.events e"
+_TYPED = "$.nested::json.k"
+
+
+def _analyze(sql, paths=None, dialect="spark"):
+    target = {"source": "db.events", "column": "payload"}
+    if paths is not None:
+        target["paths"] = paths
+    with TestClient(app) as api:
+        response = api.post("/api/sql/subfield-lineage", json={
+            "sql": sql, "dialect": dialect, "pruning_targets": [target],
+        })
+    assert response.status_code == 200, response.text
+    return {entry["path"]: entry for entry in response.json()["pruning"]["entries"]}
+
+
+def _statuses(entries):
+    return {path: row["status"] for path, row in entries.items()}
+
+
+@pytest.mark.parametrize("dialect", ["spark", "hive"])
+def test_automatic_paths_publish_the_actual_reparse_and_no_flattened_path(dialect):
+    entries = _analyze(_NESTED, dialect=dialect)
+    assert _statuses(entries) == {"$.nested": "KEEP", _TYPED: "KEEP"}
+    assert entries[_TYPED]["evidence"] == [
+        {"path": _TYPED, "line": 1, "reason": "final_projection"},
+    ]
+
+
+def test_explicit_nested_candidates_preserve_the_parent_and_legacy_overlap():
+    entries = _analyze(_NESTED, [_TYPED, "$.nested", "$.nested.k", "$.separate"])
+    assert _statuses(entries) == {
+        _TYPED: "KEEP", "$.nested": "KEEP", "$.nested.k": "KEEP", "$.separate": "PRUNE",
+    }
+    assert entries["$.nested.k"]["evidence"][0]["path"] == _TYPED
+
+
+def test_native_path_does_not_claim_reparse_or_certify_ambiguous_deletion():
+    assert _statuses(_analyze(_DIRECT)) == {"$.nested.k": "KEEP"}
+    entries = _analyze(_DIRECT, [_TYPED, "$.nested.k", "$.nested", "$.separate::json.k"])
+    assert _statuses(entries) == {
+        _TYPED: "UNKNOWN", "$.nested.k": "KEEP", "$.nested": "KEEP", "$.separate::json.k": "PRUNE",
+    }
+    assert entries[_TYPED]["evidence"][0]["path"] == "$.nested.k"
+
+
+def test_cte_passthrough_preserves_the_reparse_boundary():
+    sql = """
+    WITH base AS (SELECT get_json_object(e.payload,'$.nested') AS packed FROM db.events e),
+      relay AS (SELECT b.packed FROM base b)
+    SELECT get_json_object(r.packed,'$.k') FROM relay r
+    """
+    entries = _analyze(sql, [_TYPED, "$.nested.k", "$.separate"])
+    assert _statuses(entries) == {_TYPED: "KEEP", "$.nested.k": "KEEP", "$.separate": "PRUNE"}
+    assert entries[_TYPED]["evidence"][0]["path"] == _TYPED
+
+
+@pytest.mark.parametrize("carrier", [
+    "redact(get_json_object(e.payload,'$.nested'))",
+    "CAST(get_json_object(e.payload,'$.nested') AS STRING)",
+    "SPLIT(get_json_object(e.payload,'$.nested'),',')[0]",
+])
+def test_unproven_transformations_do_not_publish_an_exact_typed_path(carrier):
+    sql = f"SELECT get_json_object({carrier},'$.k') FROM db.events e"
+    assert _TYPED not in _analyze(sql)
+    entries = _analyze(sql, [_TYPED])
+    assert all(e["path"] != _TYPED for e in entries[_TYPED]["evidence"])
+    assert entries[_TYPED]["status"] != "PRUNE"
+
+
+def test_typed_array_index_deletion_does_not_shift_the_read_index():
+    sql = _NESTED.replace("'$.k'", "'$.a[1]'")
+    entries = _analyze(sql, ["$.nested::json.a[0]", "$.nested::json.a[1]", "$.separate"])
+    assert _statuses(entries) == {
+        "$.nested::json.a[0]": "KEEP", "$.nested::json.a[1]": "KEEP", "$.separate": "PRUNE",
+    }
+    assert entries["$.nested::json.a[0]"]["evidence"][0]["path"] == "$.nested::json.a[1]"
+
+
+def test_chained_text_extractions_preserve_each_reparse():
+    sql = _NESTED.replace("get_json_object(e.payload,'$.nested')",
+                          "get_json_object(get_json_object(e.payload,'$.nested'),'$.inner')")
+    typed = "$.nested::json.inner::json.k"
+    entries = _analyze(sql, [typed, "$.nested::json.inner.k", "$.separate"])
+    assert _statuses(entries) == {typed: "KEEP", "$.nested::json.inner.k": "UNKNOWN", "$.separate": "PRUNE"}
+    assert entries[typed]["evidence"][0]["path"] == typed
+
+
+def test_terminal_reparse_marker_is_not_a_deletion_target():
+    assert _statuses(_analyze(_DIRECT, ["$.separate::json"])) == {"$.separate::json": "UNKNOWN"}
+
+
+def test_explicit_function_override_cannot_create_verified_reparse_evidence():
+    sql = "CREATE TEMPORARY FUNCTION get_json_object AS 'sample.Opaque'; " + _NESTED
+    assert _TYPED not in _analyze(sql)
+    entries = _analyze(sql, [_TYPED])
+    assert entries[_TYPED]["status"] == "UNKNOWN"
+    assert all(e["path"] != _TYPED for e in entries[_TYPED]["evidence"])

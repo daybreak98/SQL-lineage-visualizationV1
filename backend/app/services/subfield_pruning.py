@@ -4,7 +4,7 @@ from collections.abc import Mapping
 import json
 import re
 
-from app.services.subfield_result_demands import collect_result_demands
+from app.services.subfield_result_demands import JSON_REPARSE, collect_result_demands
 from app.services.subfield_result_parser import parse_result_statements
 
 
@@ -12,6 +12,7 @@ _MEMBER = re.compile(r"\.([^\W]+)")
 _INDEX = re.compile(r"\[(0|[1-9]\d*)\]")
 _SINGLE_QUOTED = re.compile(r"\['((?:[^'\\]|\\['\\])*)'\]")
 _DECODER = json.JSONDecoder()
+_REPARSE_PATH_MARKER = "::json"
 
 
 def decode_candidate(path):
@@ -29,6 +30,9 @@ def decode_candidate(path):
         elif m := _SINGLE_QUOTED.match(path, i):
             tokens.append(("key", re.sub(r"\\(['\\])", r"\1", m[1])))
             i = m.end()
+        elif path.startswith(_REPARSE_PATH_MARKER, i):
+            tokens.append(JSON_REPARSE)
+            i += len(_REPARSE_PATH_MARKER)
         elif path.startswith('["', i):
             try:
                 key, end = _DECODER.raw_decode(path, i + 1)
@@ -40,7 +44,8 @@ def decode_candidate(path):
             i = end + 1
         else:
             return None
-    return tuple(tokens)
+    # A parser hop itself is not a deletable member or array slot.
+    return tuple(tokens) if tokens[-1] != JSON_REPARSE else None
 
 
 def render_path(tokens):
@@ -55,6 +60,8 @@ def render_path(tokens):
             pieces.append(f"[{value}]")
         elif kind == "any_element":
             pieces.append("[*]")
+        elif (kind, value) == JSON_REPARSE:
+            pieces.append(_REPARSE_PATH_MARKER)
         else:
             return None
     return "".join(pieces)
@@ -72,6 +79,15 @@ def _interferes(candidate, observed):
         return (i + 1 == len(candidate) and left[0] == right[0] == "index"
                 and left[1] < right[1])
     return True
+
+
+def _crosses_reparse_boundary(candidate, observed):
+    # A native object navigation and a parse of text under the same prefix
+    # may refer to the same data. A shape mismatch is not proof of disjointness.
+    for left, right in zip(candidate, observed):
+        if not _component_matches(left, right):
+            return JSON_REPARSE in (left, right)
+    return False
 
 
 def _same_name(left, right):
@@ -105,7 +121,19 @@ def _candidate_decision(path, demands, parsed):
                   if any(not r["path"] for r in reads)
                   else "这个路径会影响最终返回的值，或影响哪些记录进入最终结果。")
         return "KEEP", reason, reads
-    gaps = [r for r in demands["gaps"] if _interferes(candidate, r["path"])]
+    if JSON_REPARSE not in candidate:
+        # Preserve historical KEEP for an ordinary path that matches the
+        # reparsed read if its carrier is a native object, without publishing
+        # that flattened spelling as the engine's read or an automatic item.
+        overlaps = [r for r in demands["reads"] if JSON_REPARSE in r["path"]
+                    and _interferes(candidate, tuple(p for p in r["path"] if p != JSON_REPARSE))]
+        if overlaps:
+            return "KEEP", "普通路径可能对应再次解析后读取的成员，不能确认可剪。", overlaps
+    uncertain_shape = [r for r in demands["reads"] if _crosses_reparse_boundary(candidate, r["path"])]
+    if uncertain_shape:
+        return "UNKNOWN", "无法确认普通对象路径与再次解析路径是否指向同一成员。", uncertain_shape
+    gaps = [r for r in demands["gaps"] if _interferes(candidate, r["path"])
+            or _crosses_reparse_boundary(candidate, r["path"])]
     if gaps:
         return "UNKNOWN", "这个路径可能被尚未解析清楚的 SQL 或函数使用，不能确认可剪。", gaps
     if not parsed or not demands["complete"]:
@@ -131,7 +159,8 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
                 *_known_paths(inventories, source, column),
                 *(u["path"] for u in uses
                   if _same_name(u.get("source"), source) and _same_name(u.get("column"), column)
-                  and isinstance(u.get("path"), str) and decode_candidate(u["path"])),
+                  and isinstance(u.get("path"), str) and (typed := decode_candidate(u["path"]))
+                  and JSON_REPARSE not in typed),
                 *(path for read in demands["reads"] if read["path"]
                   and (path := render_path(read["path"])) is not None
                   and decode_candidate(path) is not None),

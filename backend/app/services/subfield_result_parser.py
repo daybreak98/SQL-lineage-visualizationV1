@@ -510,6 +510,16 @@ def _normalize_bigint_cast(node, macros, function_bindings):
             call.replace(cast)
 
 
+def _mark_json_text_extractions(node, sql):
+    for call in node.find_all(exp.JSONExtractScalar):
+        start, end = call.meta.get("start"), call.meta.get("end")
+        if (start is not None and end is not None
+                and sql[start:end + 1].lower() == "get_json_object"
+                and not isinstance(call.parent, exp.Dot)
+                and set(call.args) == {"this", "expression"}):
+            call.meta["pruning_json_text_extraction"] = True
+
+
 def _mark_template_references(node):
     markers = ("${", "{{", "{%")
     # Lexical normalization leaves quoted identifiers unchanged.
@@ -772,7 +782,7 @@ def parse_result_statements(
                 else:
                     macros.pop(name, None)
                 continue
-            if spark and _FUNCTION_DDL.match(statement):
+            if hive_like and _FUNCTION_DDL.match(statement):
                 unresolved_function_ddl = True
             setting = _SET.fullmatch(statement) if hive_like else None
             if setting and _operational_setting(setting, dialect.lower()):
@@ -806,6 +816,9 @@ def parse_result_statements(
             else:
                 supported = False
             if supported:
+                if (dialect.lower() in {"hive", "spark"} and not unresolved_function_ddl
+                        and "get_json_object" not in macros and "get_json_object" not in function_bindings):
+                    _mark_json_text_extractions(node, sql)
                 if spark and not unresolved_function_ddl and not any(
                     name in macros or name in function_bindings for name in ("to_json", "named_struct")
                 ):

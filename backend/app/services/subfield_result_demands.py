@@ -19,6 +19,9 @@ from app.services.subfield_branch_guards import (
 )
 
 
+JSON_REPARSE = ("parse", "json")
+
+
 def _name(x):
     return str(x or "").strip().replace(chr(96), "").replace('"', "").lower()
 
@@ -523,7 +526,8 @@ class _Walker:
                 for relation in self.sources(scope).values():
                     self.relation(relation, None, (), "gap", join, "unsupported_natural_join")
 
-    def extract(self, value, field, scope, path, mode, evidence, reason, alias_first=False, key_literal=False):
+    def extract(self, value, field, scope, path, mode, evidence, reason, alias_first=False,
+                key_literal=False, json_text_result=False):
         if key_literal:
             tokens, exact = (((("key", field.this),), True)
                              if isinstance(field, exp.Literal) and field.is_string else ((), False))
@@ -534,7 +538,10 @@ class _Walker:
             # index into that result is not an index into the input array.
             self.value(value, scope, tokens, "gap", evidence, "wildcard_result_shape", alias_first)
         elif exact:
-            self.value(value, scope, tokens + path, mode, evidence, reason, alias_first)
+            # A downstream JSON path on a proven text extraction parses its
+            # result again; it does not traverse the original JSON object.
+            boundary = (JSON_REPARSE,) if path and json_text_result else ()
+            self.value(value, scope, tokens + boundary + path, mode, evidence, reason, alias_first)
         else:
             self.value(value, scope, tokens, "gap", evidence, "dynamic_json_key", alias_first)
             self.value(field, scope, (), mode, None, "dynamic_json_key", alias_first)
@@ -639,7 +646,8 @@ class _Walker:
             for child in node.iter_expressions():
                 self.value(child, scope, (), mode, evidence, reason, alias_first, guards)
         elif isinstance(node, (exp.JSONExtract, exp.JSONExtractScalar)):
-            self.extract(node.this, node.expression, scope, path, mode, evidence or node, reason, alias_first)
+            self.extract(node.this, node.expression, scope, path, mode, evidence or node, reason, alias_first,
+                         json_text_result=node.meta.get("pruning_json_text_extraction", False))
         elif isinstance(node, (exp.FromJson, exp.JSONFormat, exp.ParseJSON)):
             # SQL serialization can validate, normalize, omit, and reorder
             # fields. Do not push an output path through as an input path or
