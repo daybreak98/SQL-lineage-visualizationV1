@@ -27,11 +27,60 @@ _MACRO = re.compile(
     rf"CREATE\s+TEMPORARY\s+MACRO\s+({_WORD})\s*\(([^()]*)\)\s*(.+)",
     re.I | re.S,
 )
-_FORMAL = re.compile(
-    rf"({_WORD})\s+(?:string|boolean|tinyint|smallint|int|bigint|float|double)",
-    re.I,
-)
+_FORMAL_NAME = re.compile(_WORD)
+_FORMAL_SCALARS = {
+    exp.DType.TEXT, exp.DType.BOOLEAN, exp.DType.TINYINT, exp.DType.SMALLINT,
+    exp.DType.INT, exp.DType.BIGINT, exp.DType.FLOAT, exp.DType.DOUBLE,
+}
+_FORMAL_COLLECTION_ARITY = {exp.DType.ARRAY: 1, exp.DType.MAP: 2}
 _SET = re.compile(r"SET\s+([\w.-]+)\s*=\s*[^;]+", re.I)
+# These configure resources, execution strategy, or admission of an existing
+# write. Do not admit an entire hive.* or spark.* namespace: ANSI, variable
+# substitution, catalog, case sensitivity, and function resolution are semantic.
+_OPERATIONAL_SETTINGS = frozenset("""
+    mapred.job.priority mapreduce.jobtracker.split.metainfo.maxsize
+    hive.exec.dynamic.partition hive.exec.dynamic.partition.mode
+    hive.map.aggr hive.map.aggr.hash.force.flush.memory.threshold
+    hive.optimize.correlation hive.unarchive.automatic.enable hive.vectorized.execution.enabled
+    spark.default.parallelism spark.driver.cores spark.driver.maxresultsize
+    spark.driver.memory spark.driver.memoryoverhead
+    spark.dynamicallocation.enabled spark.dynamicallocation.maxexecutors
+    spark.dynamicallocation.minexecutors spark.executor.cores spark.executor.memory
+    spark.executor.memoryoverhead spark.executor.vcores.delta spark.io.compression.codec
+    spark.kwai.canbalanceunsafeexternalsortermem spark.kwai.maxinmemorysizewhenjoin
+    spark.kwai.optimizesortmergejoinmemory spark.kwai.sql.dynamic.maxpartition.tuneenabled
+    spark.kwai.sql.dynamic.maxpartitionbytes spark.kwai.sql.dynamic.maxpartitioncount
+    spark.memory.fraction spark.reducer.maxblocksinflightperaddress spark.reducer.maxreqsinflight
+    spark.shuffle.io.connectiontimeout spark.shuffle.io.maxretries spark.shuffle.io.retrywait
+    spark.speculation.multiplier spark.speculation.quantile spark.sql.adaptive.enabled
+    spark.sql.adaptive.maxnumpostshufflepartitions spark.sql.adaptive.minnumpostshufflepartitions
+    spark.sql.autobroadcastjointhreshold spark.sql.files.maxpartitionbytes
+    spark.sql.mergefile.avgfilesize.threshold spark.sql.mergefile.minfilecount.threshold
+    spark.sql.mergefile.target.filesize spark.sql.objecthashaggregate.sortbased.fallbackthreshold
+    spark.sql.parquet.mergev2 spark.sql.shuffle.partitions spark.stage.maxconsecutiveattempts
+    spark.yarn.executor.memoryoverhead
+""".split())
+
+
+_WRITE_ROUTING_SETTINGS = frozenset({
+    "hive.invalid.val.backup.partition.enable",
+    "hive.invalid.val.backup.partition.name",
+    "hive.load.dynamic.partitions.overwrite.all.after.static.enable",
+    "hive.load.dynamic.partitions.overwrite.all.count.max",
+})
+
+
+def _operational_setting(setting: re.Match, dialect: str) -> bool:
+    key = setting[1].casefold()
+    value = setting.group().partition("=")[2].strip().casefold()
+    if key == "hive.specify.execution.engine.enforce.name":
+        return value == ("hive" if dialect == "hive" else "spark")
+    if key in {"beacon.hook.schema.consistency.reject.enable", "hive.smart.router.failback.enable"}:
+        # The disabled rejection/fallback hook does not add a SQL input.
+        return value == "false"
+    return key in _OPERATIONAL_SETTINGS
+
+
 _TEMP_FUNCTION = re.compile(
     rf"CREATE\s+TEMPORARY\s+FUNCTION\s+({_WORD})\s+AS\s+'[^']+'"
     r"(?:\s+USING\s+(?:JAR|FILE|ARCHIVE)\s+'[^']+')?",
@@ -46,6 +95,73 @@ _QUALIFIED_IDENTIFIER = re.compile(rf"{_WORD}(?:\.{_WORD}){{1,2}}")
 class _Macro:
     parameters: tuple[str, ...]
     body: exp.Expression
+
+
+_FM_ASSIGN = re.compile(
+    rf"<#assign\s+(?P<name>{_WORD})\s*=\s*'(?P<value>(?:\\['\\]|[^'\\])*)'"
+    r"\s*(?:<#--(?:(?!-->).)*-->\s*)?>",
+    re.DOTALL,
+)
+_FM_LEXICAL = re.compile(_LEXICAL.pattern + rf"|(?P<fm_assignment>{_FM_ASSIGN.pattern})", re.DOTALL)
+_FM_SINK_PREFIXES = {
+    ("INSERT", "INTO"), ("INSERT", "INTO", "TABLE"),
+    ("INSERT", "OVERWRITE"), ("INSERT", "OVERWRITE", "TABLE"),
+}
+
+
+def _blank(source: str) -> str:
+    return "".join(char if char in "\r\n" else " " for char in source)
+
+
+def _normalize_freemarker_sink(sql: str, reader: Dialect) -> tuple[str, int | None, str | None]:
+    """Recognize one sink-only identifier; do not infer its physical table."""
+    if "<#assign" not in sql:
+        return sql, None, None
+    assignments = [m for m in _FM_LEXICAL.finditer(sql) if m.lastgroup == "fm_assignment"]
+    if len(assignments) != 1:
+        return sql, None, None
+    assignment = assignments[0]
+    value = re.sub(r"\\(['\\])", r"\1", assignment["value"])
+    db = _DB_TEMPLATE.match(value)
+    literal_suffix = db and re.fullmatch(rf"\.{_WORD}", value[db.end():])
+    if not literal_suffix and not _QUALIFIED_IDENTIFIER.fullmatch(value):
+        return sql, None, None
+    masked = sql[:assignment.start()] + _blank(assignment.group()) + sql[assignment.end():]
+    use = re.compile(r"\$\{\s*" + re.escape(assignment["name"]) + r"\s*\}")
+    matches = list(use.finditer(masked))
+    if len(matches) != 1:
+        return sql, None, None
+    target = matches[0]
+    seen_target = False
+    for span in _LEXICAL.finditer(masked):
+        if span.lastgroup == "template" and span.group().startswith("$" + "{"):
+            if span.span() != target.span():
+                return sql, None, None
+            seen_target = True
+        elif span.lastgroup == "quoted" and "$" + "{" in span.group():
+            # A second binding can hide inside a quoted relation or predicate.
+            return sql, None, None
+    if not seen_target or re.search(
+        r"</?[#@]", _LEXICAL.sub(lambda m: _blank(m.group()) if m.lastgroup in {"comment", "quoted"}
+                                else m.group(), masked)
+    ):
+        return sql, None, None
+    if target.start() < assignment.end():
+        return sql, None, None
+    prefix = []
+    for token in reader.tokenize(masked[:target.start()]):
+        if token.token_type == TokenType.SEMICOLON:
+            prefix.clear()
+        else:
+            prefix.append(token.text.upper())
+    if tuple(prefix) not in _FM_SINK_PREFIXES:
+        return sql, None, None
+    # Keep input coordinates. The marker is never visible as a source scan.
+    reference = target.group()
+    if "\n" in reference or "\r" in reference:
+        return sql, None, None
+    return (masked[:target.start()] + "_ft" + " " * (len(reference) - 3) + masked[target.end():],
+            target.start(), None if literal_suffix else value)
 
 
 def _normalize(sql: str, *, hive_like: bool) -> tuple[str, bool]:
@@ -66,7 +182,7 @@ def _normalize(sql: str, *, hive_like: bool) -> tuple[str, bool]:
         if not database and not source.startswith("{#"):
             complete = False
         # Keep CR/LF coordinates even for multiline parameter templates.
-        blank = "".join(char if char in "\r\n" else " " for char in source)
+        blank = _blank(source)
         if database:
             lo, hi = database.span(2)
             return blank[:lo] + database[2] + blank[hi:]
@@ -165,12 +281,47 @@ def _parse_at(sql: str, start: int, end: int, dialect: Dialect, lines: list[int]
     return node
 
 
-def _read_macro(sql: str, start: int, end: int, dialect: Dialect, lines: list[int], match: re.Match):
-    parameters = tuple(_FORMAL.fullmatch(item.strip()) for item in match[2].split(",")) if match[2].strip() else ()
-    if not all(parameters):
+def _is_formal_type(kind: exp.Expression | None) -> bool:
+    if not isinstance(kind, exp.DataType) or set(kind.args) - {"this", "expressions", "nested"}:
+        return False
+    if kind.this in _FORMAL_SCALARS:
+        return not kind.expressions
+    arity = _FORMAL_COLLECTION_ARITY.get(kind.this)
+    return (arity is not None and len(kind.expressions) == arity
+            and all(_is_formal_type(item) for item in kind.expressions))
+
+
+def _read_macro_formals(text: str, dialect: Dialect) -> tuple[str, ...] | None:
+    text = text.strip()
+    if not text:
+        return ()
+    # SQLGlot accepts trailing commas in a CREATE TABLE schema. A macro
+    # signature does not; retain the strict separator rule.
+    if text.endswith(","):
         return None
-    formals = tuple(parameter[1].lower() for parameter in parameters)
-    if len(formals) != len(set(formals)):
+    declaration = sqlglot.parse_one(f"CREATE TABLE _macro_formals ({text})", read=dialect)
+    if (not isinstance(declaration, exp.Create) or declaration.kind != "TABLE"
+            or not isinstance(declaration.this, exp.Schema)
+            or not declaration.this.expressions):
+        return None
+    parameters = []
+    for column in declaration.this.expressions:
+        if (not isinstance(column, exp.ColumnDef)
+                or set(column.args) - {"this", "kind", "constraints", "position"}
+                or column.args.get("position") is not None
+                or column.args.get("constraints")
+                or not isinstance(column.this, exp.Identifier)
+                or column.this.quoted
+                or not _FORMAL_NAME.fullmatch(column.name)
+                or not _is_formal_type(column.args.get("kind"))):
+            return None
+        parameters.append(column.name.lower())
+    return tuple(parameters) if len(parameters) == len(set(parameters)) else None
+
+
+def _read_macro(sql: str, start: int, end: int, dialect: Dialect, lines: list[int], match: re.Match):
+    formals = _read_macro_formals(match[2], dialect)
+    if formals is None:
         return None
     body = _parse_at(sql, start + match.start(3), end, dialect, lines)
     if any(isinstance(part, (exp.Query, exp.UDTF, exp.Star, exp.Window, exp.AggFunc, exp.Command,
@@ -286,6 +437,81 @@ def _read_external_macros(sql, reader, hive_like):
     return macros, complete
 
 
+def _table_identity(table):
+    return tuple(part.name.casefold() for part in table.parts)
+
+
+def _literal_partition(partition):
+    if not isinstance(partition, exp.Partition) or not partition.expressions:
+        return None
+    items = {}
+    for pair in partition.expressions:
+        if (not isinstance(pair, exp.EQ) or not isinstance(pair.this, exp.Column)
+                or pair.this.table or not isinstance(pair.expression, exp.Literal)):
+            return None
+        name = pair.this.name.casefold()
+        if name in items:
+            return None
+        items[name] = (pair.expression.this, pair.expression.is_string)
+    return items
+
+
+def _drop_partition_signature(node):
+    if not isinstance(node, exp.Alter) or node.kind.upper() != "TABLE":
+        return None
+    if (not isinstance(node.this, exp.Table) or not node.this.db
+            or any(node.args.get(key) for key in ("only", "cascade", "iceberg", "cluster", "partition"))):
+        return None
+    actions = node.args.get("actions") or []
+    if len(actions) != 1 or not isinstance(actions[0], exp.DropPartition):
+        return None
+    action = actions[0]
+    if (len(action.expressions) != 1
+            or any(value for key, value in action.args.items() if key not in ("expressions", "exists"))):
+        return None
+    partition = _literal_partition(action.expressions[0])
+    return (_table_identity(node.this), partition) if partition else None
+
+
+def _insert_table(statement):
+    if not isinstance(statement, exp.Insert):
+        return None
+    target = statement.this
+    if isinstance(target, exp.Schema):
+        target = target.this
+    return target if isinstance(target, exp.Table) else None
+
+
+def _reads_table(statement, table):
+    query = statement if isinstance(statement, exp.Query) else statement.expression
+    for read in query.find_all(exp.Table):
+        other = _table_identity(read)
+        # An unqualified scan with the same basename might read the target.
+        if other and all(left == right for left, right in zip(reversed(table), reversed(other))):
+            return True
+    return False
+
+
+def _partition_maintenance_is_independent(drop, following):
+    table, partition = drop
+    target = _insert_table(following[0]) if following else None
+    if (target is None or _table_identity(target) != table
+            or _literal_partition(target.args.get("partition")) != partition):
+        return False
+    return not any(_reads_table(statement, table) for statement in following)
+
+
+def _write_routing_is_independent(following):
+    written = set()
+    for statement in following:
+        if any(_reads_table(statement, table) for table in written):
+            return False
+        target = _insert_table(statement)
+        if target is not None:
+            written.add(_table_identity(target))
+    return True
+
+
 def parse_result_statements(
     sql: str, dialect: str, *, udf_sql: str | None = None
 ) -> tuple[list[exp.Expression], bool]:
@@ -298,7 +524,10 @@ def parse_result_statements(
     hive_like = dialect.lower() in {"hive", "spark", "spark2", "databricks"}
     try:
         reader = Dialect.get_or_raise(dialect)
-        normalized, complete = _normalize(sql, hive_like=hive_like)
+        sql_input, sink_offset, bound_sink = (
+            _normalize_freemarker_sink(sql, reader) if hive_like else (sql, None, None)
+        )
+        normalized, complete = _normalize(sql_input, hive_like=hive_like)
         task_starts = _export_task_starts(normalized, reader)
     except (SqlglotError, ValueError):
         return [], False
@@ -308,6 +537,8 @@ def parse_result_statements(
     function_bindings = {}
     complete &= external_complete
     results = []
+    pending_drops = []
+    routing_scopes = {}
     slices = []
     for task, (lo, hi) in enumerate(zip(task_starts, task_starts[1:] + [len(normalized)])):
         try:
@@ -347,11 +578,17 @@ def parse_result_statements(
                     macros.pop(name, None)
                 continue
             setting = _SET.fullmatch(statement) if hive_like else None
-            if setting and setting[1].lower().startswith(("hive.", "spark.", "dfs.", "mapred.", "mapreduce.")):
+            if setting and _operational_setting(setting, dialect.lower()):
+                continue
+            if setting and setting[1].casefold() in _WRITE_ROUTING_SETTINGS:
+                routing_scopes.setdefault(task, len(results))
                 continue
             if hive_like and _ADD.fullmatch(statement):
                 continue
             node = _parse_at(normalized, start, end, reader, lines)
+            if hive_like and (drop := _drop_partition_signature(node)):
+                pending_drops.append((task, len(results), drop))
+                continue
             if isinstance(node, exp.Query):
                 supported = node.args.get("into") is None
             elif isinstance(node, exp.Insert):
@@ -370,9 +607,33 @@ def parse_result_statements(
                     _normalize_bigint_cast(node, macros, function_bindings)
                 complete &= _mark_template_paths(node)
                 node.meta["pruning_export_task"] = task
+                if sink_offset is not None and start <= sink_offset < end:
+                    table = node.this
+                    if isinstance(table, exp.Schema):
+                        table = table.this
+                    # Only a single INSERT sink can be independent of its
+                    # unknown name. FROM and other binding sites are never replaced.
+                    if (isinstance(node, exp.Insert) and isinstance(table, exp.Table)
+                            and table.name == "_ft" and not table.db):
+                        node.meta["pruning_freemarker_sink"] = True
+                        if bound_sink is None:
+                            node.meta["pruning_unbound_sink"] = True
+                        else:
+                            literal_table = exp.to_table(bound_sink)
+                            for part in ("this", "db", "catalog"):
+                                table.set(part, literal_table.args.get(part))
                 results.append(node)
             else:
                 complete = False
         except (SqlglotError, RecursionError):
             complete = False
+    if sink_offset is not None:
+        complete &= (bound_sink is not None and len(results) == 1
+                     and results[0].meta.get("pruning_freemarker_sink") is True)
+    for task, first, drop in pending_drops:
+        following = [node for node in results[first:] if node.meta["pruning_export_task"] == task]
+        complete &= _partition_maintenance_is_independent(drop, following)
+    for task, first in routing_scopes.items():
+        following = [node for node in results[first:] if node.meta["pruning_export_task"] == task]
+        complete &= _write_routing_is_independent(following)
     return results, complete

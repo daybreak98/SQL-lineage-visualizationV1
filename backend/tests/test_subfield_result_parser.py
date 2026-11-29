@@ -171,3 +171,117 @@ def test_markers_inside_a_sql_string_do_not_split_tasks():
 -- ########## 任务 2/2 | dagId: 102 ##########' AS value"""
     nodes, complete = parse_result_statements(sql, "hive")
     assert complete and len(nodes) == 1
+
+
+def test_only_allowlisted_runtime_settings_are_ignorable():
+    query = "SELECT get_json_object(e.payload, '$.used') FROM db.events e"
+    settings = (
+        "SET mapred.job.priority=VERY_HIGH;"
+        "SET beacon.hook.schema.consistency.reject.enable=false;"
+        "SET spark.executor.memory=8g;"
+        "SET hive.specify.execution.engine.enforce.name=spark;"
+    )
+    nodes, complete = parse_result_statements(settings + query, "spark")
+    assert len(nodes) == 1 and complete
+
+    for setting in (
+        "SET spark.sql.caseSensitive=true;",
+        "SET hive.variable.substitute=false;",
+        "SET spark.sql.defaultCatalog=other_catalog;",
+        "SET hive.specify.execution.engine.enforce.name=hive;",
+        "SET beacon.hook.schema.consistency.reject.enable=true;",
+        "USE other_db;",
+    ):
+        nodes, complete = parse_result_statements(setting + query, "spark")
+        assert len(nodes) == 1 and not complete, setting
+
+
+def test_static_drop_of_partition_before_same_target_write_is_maintenance_only():
+    prelude = "ALTER TABLE db.sink DROP IF EXISTS PARTITION(p_date='{{ds}}');"
+    insert = "INSERT INTO TABLE db.sink PARTITION (p_date='{{ds}}') SELECT id FROM db.events"
+    nodes, complete = parse_result_statements(prelude + insert, "hive")
+    assert complete and len(nodes) == 1
+
+    for sql in (
+        prelude + insert.replace("db.events", "db.sink"),
+        prelude + insert.replace("INSERT INTO TABLE db.sink", "INSERT INTO TABLE other.sink"),
+        prelude + insert.replace("p_date='{{ds}}'", "p_date='other'"),
+        prelude + insert + "; SELECT id FROM db.sink",
+        "ALTER TABLE db.sink RENAME TO other.sink;" + insert,
+        prelude.replace("'{{ds}}'", "concat(a, b)") + insert,
+    ):
+        _, complete = parse_result_statements(sql, "hive")
+        assert not complete, sql
+
+
+def test_local_freemarker_constant_is_closed_but_catalog_lookup_recovers_only_positive_evidence():
+    sql = r"""-- export
+<#assign
+    out_name = '${ db[ \'analytics\' ] }.result'  <#-- output table -->
+>
+SET spark.executor.cores=3;
+INSERT OVERWRITE TABLE ${ out_name } PARTITION (p_date='{{ds}}', product)
+SELECT get_json_object(e.payload, '$.used'), e.product FROM db.events e;
+"""
+    nodes, complete = parse_result_statements(sql, "spark")
+    assert not complete and len(nodes) == 1
+    assert nodes[0].meta["pruning_unbound_sink"] is True
+    assert nodes[0].expression.find(exp.Column).this.meta["line"] == 7
+    assert [table.name for table in nodes[0].expression.find_all(exp.Table)] == ["events"]
+
+    literal = sql.replace(r"${ db[ \'analytics\' ] }.result", "analytics.result")
+    nodes, complete = parse_result_statements(literal, "spark")
+    assert complete and len(nodes) == 1
+    assert not nodes[0].meta.get("pruning_unbound_sink")
+
+    for unsafe in (
+        sql.replace("FROM db.events e", "FROM ${ out_name } e"),
+        literal.replace("FROM db.events e", "FROM "+chr(96)+"${out_name?keep_before_last('.')}"
+                        +chr(96)+".events e"),
+        sql + "SELECT * FROM db.other",
+        sql.replace("}.result'", "}.result' + env"),
+        sql.replace("TABLE ${ out_name }", "TABLE ${ missing_value }"),
+    ):
+        _, complete = parse_result_statements(unsafe, "spark")
+        assert not complete
+
+
+@pytest.mark.parametrize("dialect", ["hive", "spark"])
+def test_inlines_macro_with_nested_collection_formals(dialect):
+    nodes, complete = parse_result_statements(
+        "CREATE TEMPORARY MACRO extract_item(items ARRAY<MAP<STRING, STRING>>, "
+        "attrs MAP<STRING, ARRAY<INT>>, path STRING) "
+        "get_json_object(items[0]['body'], path); "
+        "SELECT extract_item(payload, ignored, '$.key') FROM db.src;", dialect
+    )
+    assert complete and len(nodes) == 1
+    read = nodes[0].find(exp.JSONExtractScalar)
+    assert read.expression.sql(dialect=dialect) == "'$.key'"
+    assert {column.name for column in nodes[0].find_all(exp.Column)} == {"payload"}
+
+
+@pytest.mark.parametrize("formals", [
+    "p MAP<STRING, UNKNOWN_TYPE>",
+    "p MAP<STRING>",
+    "p ARRAY",
+    "p MAP<STRING, STRING> NOT NULL",
+    "t.p MAP<STRING, STRING>",
+    "p ARRAY<MAP<STRING, STRING>>, P INT",
+    "p MAP<STRING, STRING>,",
+])
+def test_unsupported_typed_macro_formals_cannot_certify_negative(formals):
+    nodes, complete = parse_result_statements(
+        f"CREATE TEMPORARY MACRO read_doc({formals}) p; "
+        "SELECT read_doc(payload) FROM db.src;", "hive"
+    )
+    assert len(nodes) == 1
+    assert not complete
+    assert nodes[0].find(exp.Anonymous).name.lower() == "read_doc"
+
+
+def test_write_routing_options_do_not_hide_later_reads_of_the_written_table():
+    prefix = "SET hive.load.dynamic.partitions.overwrite.all.after.static.enable=true;"
+    insert = ("INSERT OVERWRITE TABLE db.sink PARTITION (p_date='x') "
+              "SELECT get_json_object(e.payload, '$.id') FROM db.events e")
+    assert parse_result_statements(prefix + insert, "hive")[1]
+    assert not parse_result_statements(prefix + insert + "; SELECT * FROM db.sink", "hive")[1]
