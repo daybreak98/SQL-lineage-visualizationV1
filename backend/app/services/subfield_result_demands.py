@@ -294,7 +294,8 @@ class _Walker:
             for n, field in enumerate(args[1:]):
                 if slot is not None and slot != n and slot != (self.names(scope) + [None] * len(args))[n]:
                     continue
-                self.extract(args[0], field, scope, path, mode, evidence or call, reason, key_literal=True)
+                self.extract(args[0], field, scope, path, mode, evidence or call, reason, key_literal=True,
+                             json_text_result=call.meta.get("pruning_json_tuple_text_extraction", False))
             return
         if not isinstance(query, exp.Select):
             return
