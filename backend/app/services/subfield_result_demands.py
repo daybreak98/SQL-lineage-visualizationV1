@@ -6,6 +6,16 @@ from sqlglot.errors import OptimizeError, SqlglotError
 from sqlglot.jsonpath import parse as parse_path
 from sqlglot.optimizer.scope import Scope, build_scope
 
+from app.services.subfield_branch_guards import (
+    carries_guards,
+    conjunction,
+    guarded_union_slots,
+    guards_in,
+    literal_guard,
+    plain,
+    simple_name,
+)
+
 
 def _name(x):
     return str(x or "").strip().replace(chr(96), "").replace('"', "").lower()
@@ -519,17 +529,76 @@ class _Walker:
             self.value(value, scope, tokens, "gap", evidence, "dynamic_json_key", alias_first)
             self.value(field, scope, (), mode, None, "dynamic_json_key", alias_first)
 
-    def value(self, node, scope, path, mode, evidence, reason, alias_first=False):
+    def _plain_branch_projection(self, scope, slot):
+        expr = plain(scope.expression.selects[slot])
+        if isinstance(expr, exp.Null) or isinstance(expr, exp.Literal) and expr.is_string:
+            return True
+        if type(expr) is not exp.JSONExtractScalar or set(expr.args) - {"this", "expression"}:
+            return False
+        path, exact = _tokens(expr.expression)
+        # Only fixed member extraction over one actual table column is
+        # treated as a pure text projection. Do not suppress UDFs, casts,
+        # nested scopes or indexing even if the conditional value is dead.
+        carrier = plain(expr.this)
+        if (not exact or not path or any(kind != "key" for kind, _ in path)
+                or not isinstance(carrier, exp.Column) or carrier.is_star or carrier.db):
+            return False
+        sources = self.sources(scope)
+        relations = ([sources.get(_name(carrier.table))] if carrier.table else list(sources.values()))
+        return len(relations) == 1 and isinstance(relations[0], exp.Table)
+
+    def _guarded_column(self, node, scope, mode, evidence, reason, guards):
+        if (not guards or len(node.parts) != 2 or not simple_name(node.table)
+                or not simple_name(node.name)):
+            return False
+        alias = node.table
+        qualifiers = (*scope.lateral_sources, *self.selected.get(id(scope), ()))
+        if alias not in qualifiers or len(qualifiers) != len({_name(q) for q in qualifiers}):
+            return False
+        constraints = [(key, value) for rel, key, value in guards if rel == alias]
+        if not constraints:
+            return False
+        relation = self.sources(scope).get(_name(alias))
+        if not isinstance(relation, Scope):
+            return False
+        proof = guarded_union_slots(relation, node.name, constraints)
+        if proof is None:
+            return False
+        slot, leaves, excluded = proof
+        # The value also needs a common text type on all leaves. A mixed
+        # type could force an unsafe conversion even before IF is evaluated.
+        if not all(self._plain_branch_projection(branch, slot) for branch in leaves):
+            return False
+        reachable = [branch for branch in leaves if id(branch) not in excluded]
+        # Conditions only narrow this value use. UNION branches still
+        # contribute rows, and independent demands on the same slot remain.
+        self.rows(relation, mode)
+        for branch in reachable:
+            self.select(branch, slot, (), mode, evidence or node, reason)
+        return True
+
+    def value(self, node, scope, path, mode, evidence, reason, alias_first=False,
+              guards=(), infer_guards=False):
         if node is None:
             return
-        key = id(node), id(scope), path, mode, reason, alias_first
+        key = id(node), id(scope), path, mode, reason, alias_first, guards, infer_guards
         if key in self.values_seen:
             return
         self.values_seen.add(key)
         if isinstance(node, (exp.Alias, exp.Paren)):
-            self.value(node.this, scope, path, mode, evidence, reason, alias_first)
+            self.value(node.this, scope, path, mode, evidence, reason, alias_first, guards, infer_guards)
         elif isinstance(node, exp.Column):
-            self.col(node, scope, path, mode, evidence, reason, alias_first)
+            if path or not self._guarded_column(node, scope, mode, evidence, reason, guards):
+                self.col(node, scope, path, mode, evidence, reason, alias_first)
+        elif isinstance(node, exp.And) and not path and (guards or infer_guards):
+            terms = tuple(conjunction(node))
+            conditions = [literal_guard(term) if infer_guards else None for term in terms]
+            for index, term in enumerate(terms):
+                siblings = tuple(g for i, g in enumerate(conditions) if i != index and g is not None)
+                self.value(term, scope, (), mode, evidence, reason, alias_first, (*guards, *siblings))
+        elif guards and not path and carries_guards(node):
+            for child in node.iter_expressions():
+                self.value(child, scope, (), mode, evidence, reason, alias_first, guards)
         elif isinstance(node, (exp.JSONExtract, exp.JSONExtractScalar)):
             self.extract(node.this, node.expression, scope, path, mode, evidence or node, reason, alias_first)
         elif isinstance(node, (exp.FromJson, exp.JSONFormat, exp.ParseJSON)):
@@ -544,13 +613,21 @@ class _Walker:
             query = node.this if isinstance(node, exp.Subquery) else node
             if id(query) in self.scopes:
                 self.select(self.scopes[id(query)], None, path, mode, evidence, reason)
+        elif isinstance(node, exp.If) and not path:
+            self.value(node.this, scope, (), mode, evidence, reason, alias_first, infer_guards=True)
+            self.value(node.args.get("true"), scope, (), mode, evidence, reason, alias_first,
+                       guards=guards_in(node.this))
+            self.value(node.args.get("false"), scope, (), mode, evidence, reason, alias_first)
         elif isinstance(node, exp.Case):
-            # CASE preserves the value of the chosen branch; its predicates
-            # still affect which branch supplies that value.
+            # In searched CASE only a true predicate admits its result arm.
+            # Simple CASE operands and default arms keep existing behavior.
             self.value(node.this, scope, (), mode, evidence, reason, alias_first)
+            searched = node.this is None
             for branch in node.args.get("ifs") or ():
-                self.value(branch.this, scope, (), mode, evidence, reason, alias_first)
-                self.value(branch.args.get("true"), scope, path, mode, evidence, reason, alias_first)
+                self.value(branch.this, scope, (), mode, evidence, reason, alias_first,
+                           infer_guards=searched and not path)
+                self.value(branch.args.get("true"), scope, path, mode, evidence, reason, alias_first,
+                           guards=guards_in(branch.this) if searched and not path else ())
             self.value(node.args.get("default"), scope, path, mode, evidence, reason, alias_first)
         elif isinstance(node, exp.Window):
             for child in node.iter_expressions():
