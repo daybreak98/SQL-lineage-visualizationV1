@@ -11,15 +11,54 @@ import re
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects import Dialect
+from sqlglot.dialects.spark import Spark
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import traverse_scope
+from sqlglot.parsers.spark import SparkParser
 from sqlglot.tokens import TokenType
 
 from app.services.subfield_template_relations import mark_table_templates
 
 
+def _spark_pruning_named_struct(args):
+    # The default builder erases keys and an unmatched trailing argument.
+    # Keep those arguments for unknown cases instead of missing a read.
+    call = exp.Anonymous(this="named_struct", expressions=args)
+    call.meta["pruning_check_named_struct"] = True
+    return call
+
+
+class _SparkPruningParser(SparkParser):
+    FUNCTIONS = {**SparkParser.FUNCTIONS, "NAMED_STRUCT": _spark_pruning_named_struct}
+
+    def _is_fixed_struct_key(self, key):
+        pos = key.meta.get("start")
+        return (isinstance(key, exp.Literal) and key.is_string and pos is not None
+                # Spark sessions can interpret double quotes as identifiers.
+                and self.sql[pos:pos + 1] == "'"
+                and not any(marker in key.this for marker in ("${", "{{", "{%")))
+
+    def validate_expression(self, expression, args=None):
+        if isinstance(expression, exp.Anonymous) and expression.meta.pop("pruning_check_named_struct", False):
+            keys = (args or ())[::2]
+            if (keys and len(args) % 2 == 0 and not any(arg.is_star for arg in args)
+                    and all(self._is_fixed_struct_key(key) for key in keys)
+                    and len({key.this.casefold() for key in keys}) == len(keys)):
+                expression = SparkParser.FUNCTIONS["NAMED_STRUCT"](args)
+                expression.meta["pruning_literal_named_struct"] = True
+        return super().validate_expression(expression, args)
+
+
+class _SparkPruningDialect(Spark):
+    Parser = _SparkPruningParser
+
+
 _WORD = r"[A-Za-z_][A-Za-z_0-9]*"
 _DB_TEMPLATE = re.compile(r"""\$\{\s*db\s*\[\s*(['"])([A-Za-z_][A-Za-z_0-9]*)\1\s*\]\s*\}""")
+_FUNCTION_DDL = re.compile(
+    r"^(?:CREATE\s+(?:OR\s+REPLACE\s+)?|DROP\s+)(?:TEMPORARY\s+)?(?:FUNCTION|MACRO)\b",
+    re.I,
+)
 _LEXICAL = re.compile(
     r"""(?P<quoted>'(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*"|`(?:``|[^`])*`)"""
     r"|(?P<comment>--[^\n]*|/\*.*?\*/)"
@@ -662,9 +701,10 @@ def parse_result_statements(
     Unsupported active statements do not hide recoverable neighboring outputs,
     but they prevent the returned script from proving an absent output path.
     """
+    spark = dialect.lower() == "spark"
     hive_like = dialect.lower() in {"hive", "spark", "spark2", "databricks"}
     try:
-        reader = Dialect.get_or_raise(dialect)
+        reader = _SparkPruningDialect() if spark else Dialect.get_or_raise(dialect)
         sql_input, fm_sink = _normalize_freemarker_sink(sql, reader) if hive_like else (sql, None)
         normalized, complete = _normalize(sql_input, hive_like=hive_like)
         task_starts = _export_task_starts(normalized, reader)
@@ -686,6 +726,7 @@ def parse_result_statements(
         except (SqlglotError, ValueError):
             complete = False
     current_task = 0
+    unresolved_function_ddl = False
     unbound_sink_is_terminal = False
     unbound_sink_has_closed_prelude = True
     resource_prelude_open = True
@@ -693,6 +734,7 @@ def parse_result_statements(
         if task != current_task:
             macros = dict(supplied_macros)
             function_bindings.clear()
+            unresolved_function_ddl = False
             current_task = task
             resource_prelude_open = True
         statement = normalized[start:end].rstrip()
@@ -727,6 +769,8 @@ def parse_result_statements(
                 else:
                     macros.pop(name, None)
                 continue
+            if spark and _FUNCTION_DDL.match(statement):
+                unresolved_function_ddl = True
             setting = _SET.fullmatch(statement) if hive_like else None
             if setting and _operational_setting(setting, dialect.lower()):
                 continue
@@ -743,6 +787,8 @@ def parse_result_statements(
                 continue
             resource_prelude_open = False
             node = _parse_at(normalized, start, end, reader, lines)
+            if spark and isinstance(node, (exp.Create, exp.Drop)) and node.kind in {"FUNCTION", "MACRO"}:
+                unresolved_function_ddl = True
             if hive_like and (drop := _drop_partition_signature(node)):
                 pending_drops.append((task, len(results), drop))
                 continue
@@ -757,6 +803,15 @@ def parse_result_statements(
             else:
                 supported = False
             if supported:
+                if spark and not unresolved_function_ddl and not any(
+                    name in macros or name in function_bindings for name in ("to_json", "named_struct")
+                ):
+                    # Capture the original pair before a macro can create
+                    # either the serializer or the struct in the parsed tree.
+                    for call in node.find_all(exp.JSONFormat):
+                        if (set(call.args) == {"this"} and isinstance(call.this, exp.Struct)
+                                and call.this.meta.get("pruning_literal_named_struct")):
+                            call.meta["pruning_fixed_named_json"] = True
                 if hive_like:
                     _normalize_tables(node)
                     node, expanded = _expand_macros(node, macros, reader)

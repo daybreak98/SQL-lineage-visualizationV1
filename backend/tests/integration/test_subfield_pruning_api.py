@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -215,3 +216,61 @@ def test_lateral_rhs_sees_sources_through_multiple_parenthesized_groups():
                  source_schemas={"demo.side": {"columns": ["i"], "complete": True,
                                               "version": "t1", "evidence": "fixture DDL"}})
     assert verdicts(result) == {("payload", "$.id"): "UNKNOWN", ("payload", "$.unused"): "PRUNE"}
+
+
+
+def test_spark_final_named_struct_json_preserves_each_real_input_dependency():
+    result = run("""INSERT INTO demo.result
+        SELECT TO_JSON(NAMED_STRUCT(
+          'renamed', GET_JSON_OBJECT(e.payload, '$.used'),
+          'route', CASE WHEN GET_JSON_OBJECT(
+                       split(GET_JSON_OBJECT(e.payload, '$.hint'), ',')[0], '$.biz'
+                   ) = 'search' THEN 'search' ELSE 'other' END,
+          'opaque', external_udf(GET_JSON_OBJECT(e.payload, '$.opaque'))
+        )) AS payload
+        FROM demo.events e""", [{"source": "demo.events", "column": "payload",
+            "paths": ["$.used", "$.hint", "$.opaque", "$.renamed", "$.unused"]}])
+    assert verdicts(result) == {
+        ("payload", "$.used"): "KEEP", ("payload", "$.hint"): "KEEP",
+        ("payload", "$.opaque"): "UNKNOWN", ("payload", "$.renamed"): "PRUNE",
+        ("payload", "$.unused"): "PRUNE",
+    }
+
+
+@pytest.mark.parametrize(("dialect", "sql"), [
+    ("hive", "SELECT to_json(named_struct('k', get_json_object(e.payload, '$.x'))) FROM demo.events e"),
+    ("spark", "SELECT to_json(struct(get_json_object(e.payload, '$.x') AS k)) FROM demo.events e"),
+    ("spark", "SELECT to_json(named_struct('k', get_json_object(e.payload, '$.x'), 'K', 'hi')) FROM demo.events e"),
+    ("spark", "SELECT to_json(named_struct('k', get_json_object(e.payload, '$.x'), 'dangling')) FROM demo.events e"),
+    ("spark", "SELECT to_json(named_struct(e.key_name, get_json_object(e.payload, '$.x'))) FROM demo.events e"),
+    ("spark", "SELECT to_json(named_struct('k', get_json_object(e.payload, '$.x')), map('ignoreNullFields', 'false')) FROM demo.events e"),
+    ("spark", "SELECT from_json(e.payload, 'x STRING') FROM demo.events e"),
+    ("spark", "SELECT get_json_object(to_json(named_struct('k', get_json_object(e.payload, '$.x'))), '$.k') FROM demo.events e"),
+    ("spark", "SELECT left(to_json(named_struct('k', get_json_object(e.payload, '$.x'))), 0) FROM demo.events e"),
+    ("spark", "SELECT external_udf(to_json(named_struct('k', get_json_object(e.payload, '$.x')))) FROM demo.events e"),
+    ("spark", "WITH q AS (SELECT to_json(named_struct('k', get_json_object(e.payload, '$.x'))) AS j FROM demo.events e) SELECT get_json_object(j, '$.k') FROM q"),
+    ("spark", "CREATE TEMPORARY FUNCTION to_json AS 'example.Writer'; SELECT to_json(named_struct('k', get_json_object(e.payload, '$.x'))) FROM demo.events e"),
+    ("spark", "CREATE TEMPORARY FUNCTION named_struct AS 'example.Writer'; SELECT to_json(named_struct('k', get_json_object(e.payload, '$.x'))) FROM demo.events e"),
+    ("spark", "CREATE /* gap */ TEMPORARY FUNCTION to_json AS 'example.Writer'; SELECT to_json(named_struct('k', get_json_object(e.payload, '$.x'))) FROM demo.events e"),
+    ("spark", "SET spark.sql.ansi.doubleQuotedIdentifiers=true; SELECT to_json(named_struct(\"k\", get_json_object(e.payload, '$.x'))) FROM demo.events e"),
+    ("spark", "SELECT to_json(named_struct('${key}', get_json_object(e.payload, '$.x'), 'k', 'constant')) FROM demo.events e"),
+    ("spark", "CREATE TEMPORARY MACRO wrap(v STRING) to_json(named_struct('k', v)); SELECT wrap(get_json_object(e.payload, '$.x')) FROM demo.events e"),
+    ("spark", "SET spark.sql.mapKeyDedupPolicy=LAST_WIN; SELECT to_json(named_struct('k', map('d',get_json_object(e.payload,'$.x'),'d','constant'))) FROM demo.events e"),
+    ("spark", "SELECT to_json(named_struct('k', coalesce('constant',get_json_object(e.payload,'$.x')))) FROM demo.events e"),
+])
+def test_named_struct_json_does_not_promote_unproven_values(dialect, sql):
+    result = run(sql, [{"source": "demo.events", "column": "payload", "paths": ["$.x"]}],
+                 dialect=dialect)
+    assert verdicts(result) == {("payload", "$.x"): "UNKNOWN"}
+
+
+def test_unproven_named_struct_keeps_input_reads_in_key_and_leftover_argument():
+    result = run("""SELECT
+        to_json(named_struct(get_json_object(e.payload, '$.key'), 'constant')),
+        to_json(named_struct('k', 'constant', get_json_object(e.payload, '$.last')))
+        FROM demo.events e""", [{"source": "demo.events", "column": "payload",
+            "paths": ["$.key", "$.last", "$.unused"]}])
+    assert verdicts(result) == {
+        ("payload", "$.key"): "UNKNOWN", ("payload", "$.last"): "UNKNOWN",
+        ("payload", "$.unused"): "PRUNE",
+    }

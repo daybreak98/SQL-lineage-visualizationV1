@@ -134,6 +134,7 @@ class _Walker:
         self.rows_seen, self.values_seen, self.slots_seen, self.binding = set(), set(), set(), set()
         self.found = False
         self.selected, self.uncertain_scopes = {}, set()
+        self.direct_result_scopes = set()
 
     def note(self, path, node, reason, gap=False):
         line = next((n.meta["line"] for n in node.walk() if n.meta.get("line")), None) if node is not None else None
@@ -586,6 +587,35 @@ class _Walker:
             self.select(branch, slot, (), mode, evidence or node, reason)
         return True
 
+    def _final_named_struct_values(self, node, scope, path, mode, reason):
+        if (path or mode != "read" or reason != "final_projection"
+                or id(scope) not in self.direct_result_scopes
+                or not node.meta.get("pruning_fixed_named_json")):
+            return ()
+        # Empty path alone also occurs inside opaque, truncating, and other
+        # consumers. Only a direct final projection observes this whole JSON.
+        projection = node
+        while isinstance(projection.parent, (exp.Alias, exp.Paren)):
+            projection = projection.parent
+        if projection.parent is not scope.expression or projection.arg_key != "expressions":
+            return ()
+        return tuple(field.expression for field in node.this.expressions)
+
+    @staticmethod
+    def _observable_struct_value(node):
+        node = plain(node)
+        if isinstance(node, (exp.Column, exp.JSONExtract, exp.JSONExtractScalar)):
+            return True
+        if isinstance(node, exp.Case) and node.this is None:
+            # Recognize route labels: the predicates choose between distinct
+            # constants, including the implicit NULL when no arm matches.
+            options = [plain(branch.args.get("true")) for branch in node.args.get("ifs") or ()]
+            options.append(plain(node.args.get("default")) or exp.Null())
+            return (all(isinstance(x, (exp.Literal, exp.Null)) for x in options)
+                    and len(set(options)) > 1)
+        # A constructed or transformed field can erase a nested input.
+        return False
+
     def value(self, node, scope, path, mode, evidence, reason, alias_first=False,
               guards=(), infer_guards=False):
         if node is None:
@@ -614,8 +644,17 @@ class _Walker:
             # SQL serialization can validate, normalize, omit, and reorder
             # fields. Do not push an output path through as an input path or
             # turn uncertainty into a whole-subtree definite read.
-            for child in node.iter_expressions():
-                self.value(child, scope, (), "gap", evidence or node, "json_conversion", alias_first)
+            values = (self._final_named_struct_values(node, scope, path, mode, reason)
+                      if isinstance(node, exp.JSONFormat) else ())
+            if values:
+                for value in values:
+                    if self._observable_struct_value(value):
+                        self.value(value, scope, (), mode, evidence, reason, alias_first)
+                    else:
+                        self.value(value, scope, (), "gap", evidence or node, "json_conversion", alias_first)
+            else:
+                for child in node.iter_expressions():
+                    self.value(child, scope, (), "gap", evidence or node, "json_conversion", alias_first)
         elif isinstance(node, exp.Exists) and id(node.this) in self.scopes:
             self.rows(self.scopes[id(node.this)], mode)
         elif isinstance(node, (exp.Query, exp.Subquery)):
@@ -712,6 +751,7 @@ def collect_result_demands(statements, source, column, source_schemas=None,
             and _table(relation).rsplit(".", 1)[-1] == walk.target
         }
         walk.ambiguous_target = len(physical) > 1
+    walk.direct_result_scopes = {id(root) for root in roots}
     selections = [selected_slots] if isinstance(selected_slots, (str, int)) else selected_slots
     for root in roots:
         if not selections:
