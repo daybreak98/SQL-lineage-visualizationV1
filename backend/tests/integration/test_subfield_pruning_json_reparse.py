@@ -184,3 +184,51 @@ def test_hive_native_member_projection_keeps_direct_and_opaque_input_uncertain(c
     assert _statuses(hive) == {affected: "UNKNOWN", sibling: "PRUNE", unrelated: "PRUNE"}
     assert hive[affected]["evidence"][0]["path"] == "$.groups.id"
     assert _statuses(_analyze(sql, paths, dialect="spark")) == dict.fromkeys(paths, "PRUNE")
+
+
+@pytest.mark.parametrize(("query", "observed"), [
+    ("get_json_object(get_json_object(e.payload,'$.encoded'),'$.groups.id')",
+     "$.encoded::json.groups.id"),
+    ("get_json_object(get_json_object(get_json_object(e.payload,'$.encoded'),'$.groups.id'),'$[0].key')",
+     "$.encoded::json.groups.id::json[0].key"),
+])
+def test_hive_array_projection_after_reparse_keeps_encoded_contributor_uncertain(query, observed):
+    # Hive 3.1.3, encoded = '{"groups":[{"id":{"key":1},"peer":2}]}':
+    # removing id changes the projection/result to NULL, removing peer doesn't.
+    sql = f"SELECT {query} FROM db.events e"
+    affected = "$.encoded::json.groups[0].id"
+    sibling = "$.encoded::json.groups[0].peer"
+    paths = [affected, sibling, "$.outside"]
+    hive = _analyze(sql, paths, dialect="hive")
+    assert _statuses(hive) == {affected: "UNKNOWN", sibling: "PRUNE", "$.outside": "PRUNE"}
+    assert hive[affected]["evidence"][0]["path"] == observed
+    assert _statuses(_analyze(sql, paths, dialect="spark")) == dict.fromkeys(paths, "PRUNE")
+
+
+def test_hive_later_projection_segments_require_the_same_full_typed_prefix():
+    wrapped = "get_json_object(e.payload,'$.wrappers[1]')"
+    decoded = f"get_json_object({wrapped},'$.encoded')"
+    projected = f"get_json_object({decoded},'$.groups.id')"
+    sql = f"SELECT get_json_object({projected},'$[1].key') FROM db.events e"
+    prefix = "$.wrappers[1]::json.encoded::json.groups"
+    shifted = f"{prefix}[0]"
+    affected = f"{shifted}.id"
+    sibling = f"{shifted}.peer"
+    different_prefix = "$.wrappers[0]::json.encoded::json.groups[0].id"
+    paths = [shifted, affected, sibling, different_prefix, "$.outside"]
+    assert _statuses(_analyze(sql, paths, dialect="hive")) == {
+        shifted: "UNKNOWN", affected: "UNKNOWN", sibling: "PRUNE",
+        different_prefix: "PRUNE", "$.outside": "PRUNE",
+    }
+
+
+@pytest.mark.parametrize("inner, candidate", [
+    ("get_json_object(e.payload,'$.groups.id')", "$.groups[0].id"),
+    ("get_json_object(get_json_object(e.payload,'$.encoded'),'$.groups.id')",
+     "$.encoded::json.groups[0].id"),
+])
+def test_hive_named_root_cannot_read_the_implicit_array_from_an_earlier_segment(inner, candidate):
+    sql = f"SELECT get_json_object({inner},'$.key') FROM db.events e"
+    assert _statuses(_analyze(sql, [candidate, "$.outside"], dialect="hive")) == {
+        candidate: "PRUNE", "$.outside": "PRUNE",
+    }
