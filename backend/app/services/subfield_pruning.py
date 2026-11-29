@@ -257,6 +257,23 @@ def _detail(record):
             "reason": record.get("reason")}
 
 
+# Use the existing PruningTarget request envelope for added automatic paths.
+# Do not truncate paths that the old default collector already returned.
+_MAX_AUTO_PRUNING_PATHS = 5_000
+
+
+def _observed_reparse_carriers(reads):
+    for read in reads:
+        path = read["path"]
+        for index, part in enumerate(path):
+            if not index or part != JSON_REPARSE:
+                continue
+            prefix = path[:index]
+            spelling = render_path(prefix)
+            if spelling is not None and decode_candidate(spelling) == prefix:
+                yield spelling
+
+
 def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping, uses, *, udf_sql=None):
     unresolved_settings = []
     parsed_statements, complete = parse_result_statements(
@@ -287,6 +304,14 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
                   and decode_candidate(path) is not None),
             ]
         candidates = list(dict.fromkeys(candidates))
+        if not has_inventory and len(candidates) < _MAX_AUTO_PRUNING_PATHS:
+            seen = set(candidates)
+            for path in _observed_reparse_carriers(demands["reads"]):
+                if path not in seen:
+                    seen.add(path)
+                    candidates.append(path)
+                    if len(candidates) >= _MAX_AUTO_PRUNING_PATHS:
+                        break
         summaries.append({"source": source, "column": column, "candidate_count": len(candidates),
                           "inventory_complete": has_inventory,
                           "note": None if has_inventory else "只检查了从 SQL 查到的键；没有 JSON 键清单可核对。"})
