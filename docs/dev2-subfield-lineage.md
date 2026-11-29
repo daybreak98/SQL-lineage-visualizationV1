@@ -58,6 +58,8 @@ $result.pruning.entries | Select-Object path, status, reason
 
 `pruning.targets[].inventory_complete: false` 表示没有提供显式候选或键目录，只能检查从 SQL 中识别到的路径。为 `true` 也不表示系统已经核实目录真实、完整或同版。
 
+没传待查键或键目录时，若 SQL 确实沿 `$.exp_params::json.ad_placement_params::json.is_ad_photo` 读到最终结果，自动结果也会检查沿途已证的 `$.exp_params::json.ad_placement_params`。这不会补猜 SQL 没读过的键。传了 `paths` 则仍只检查指定项。
+
 ## 3. 为什么这样判断
 
 1. **先认清数据从哪来。** 按指定方言解析 SQL，把别名、临时视图、CTE、连接和联合分支的列尽量追到物理源表，避免把其他表同名 JSON 列里的键记到主表上。
