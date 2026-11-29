@@ -76,6 +76,8 @@ _FORMAL_SCALARS = {
 }
 _FORMAL_COLLECTION_ARITY = {exp.DType.ARRAY: 1, exp.DType.MAP: 2}
 _SET = re.compile(r"SET\s+([\w.-]+)\s*=\s*[^;]+", re.I)
+_SET_LOCATION = re.compile(r"SET\s+([A-Za-z0-9_.-]{1,128})\s*=\s*(?=[^\s;])", re.I | re.ASCII)
+_MAX_SET_LOCATIONS = 3
 # These configure resources, execution strategy, or admission of an existing
 # write. Do not admit an entire hive.* or spark.* namespace: ANSI, variable
 # substitution, catalog, case sensitivity, and function resolution are semantic.
@@ -713,13 +715,15 @@ def _unbound_freemarker_sink_is_independent(statement, suffix):
 
 
 def parse_result_statements(
-    sql: str, dialect: str, *, udf_sql: str | None = None
+    sql: str, dialect: str, *, udf_sql: str | None = None,
+    unresolved_settings: list[tuple[int, str]] | None = None,
 ) -> tuple[list[exp.Expression], bool]:
     """Return analyzable output candidates in order, plus completeness.
 
     The caller decides whether an output candidate is transient or terminal.
     Unsupported active statements do not hide recoverable neighboring outputs,
     but they prevent the returned script from proving an absent output path.
+    The optional diagnostic collects only locations and keys, never values.
     """
     spark = dialect.lower() == "spark"
     hive_like = dialect.lower() in {"hive", "spark", "spark2", "databricks"}
@@ -731,6 +735,10 @@ def parse_result_statements(
     except (SqlglotError, ValueError):
         return [], False
     lines = [0] + [match.end() for match in re.finditer("\n", sql)]
+    # Don't describe a setting as active if unrendered control may have
+    # conditionally emitted it. The normal completeness result is unchanged.
+    settings_are_locatable = (unresolved_settings is not None and hive_like
+                              and complete and not _FM_OTHER_CONTROL.search(normalized))
     supplied_macros, external_complete = _read_external_macros(udf_sql, reader, hive_like)
     macros = dict(supplied_macros)
     function_bindings = {}
@@ -758,6 +766,7 @@ def parse_result_statements(
             current_task = task
             resource_prelude_open = True
         statement = normalized[start:end].rstrip()
+        unsupported_statement = False
         if fm_sink is not None and fm_sink.literal is None and end <= fm_sink.offset:
             setting = _SET.fullmatch(statement)
             # Other accepted setup can change relation/function bindings. Do
@@ -858,8 +867,14 @@ def parse_result_statements(
                 results.append(node)
             else:
                 complete = False
+                unsupported_statement = True
         except (SqlglotError, RecursionError):
             complete = False
+            unsupported_statement = True
+        if (unsupported_statement and settings_are_locatable and unresolved_settings is not None
+                and len(unresolved_settings) < _MAX_SET_LOCATIONS
+                and (location := _SET_LOCATION.match(sql, start, end))):
+            unresolved_settings.append((bisect_right(lines, start), location[1]))
     if fm_sink is not None:
         complete &= (len(results) == 1 and results[0].meta.get("pruning_freemarker_sink") is True)
         if complete and fm_sink.literal is None:

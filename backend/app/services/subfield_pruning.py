@@ -116,7 +116,10 @@ def _has_inventory(inventories, source, column):
                for table, cols in inventories.items())
 
 
-def _candidate_decision(path, demands, parsed):
+_INCOMPLETE_REASON = "没有完整追清最终结果的来源，不能确认可剪。"
+
+
+def _candidate_decision(path, demands, parsed, *, incomplete_reason=_INCOMPLETE_REASON):
     candidate = decode_candidate(path)
     if candidate is None:
         return "UNKNOWN", "无法识别这条 JSON 路径，请使用具体的键名或数组下标。", []
@@ -142,7 +145,7 @@ def _candidate_decision(path, demands, parsed):
     if gaps:
         return "UNKNOWN", "这个路径可能被尚未解析清楚的 SQL 或函数使用，不能确认可剪。", gaps
     if not parsed or not demands["complete"]:
-        return "UNKNOWN", "没有完整追清最终结果的来源，不能确认可剪。", []
+        return "UNKNOWN", incomplete_reason, []
     return "PRUNE", "沿最终结果往回追，没有发现该路径会影响返回值或返回的记录。", []
 
 
@@ -152,7 +155,14 @@ def _detail(record):
 
 
 def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping, uses, *, udf_sql=None):
-    parsed_statements, complete = parse_result_statements(sql, dialect, udf_sql=udf_sql)
+    unresolved_settings = []
+    parsed_statements, complete = parse_result_statements(
+        sql, dialect, udf_sql=udf_sql, unresolved_settings=unresolved_settings,
+    )
+    incomplete_reason = _INCOMPLETE_REASON
+    if unresolved_settings:
+        locations = "；".join(f"第 {line} 行 {key}" for line, key in unresolved_settings)
+        incomplete_reason = f"没有完整追清最终结果的来源。其中，以下 SET 配置对剪枝的影响无法核实：{locations}。不能确认可剪。"
     rows, summaries = [], []
     for target in targets:
         source, column = target["source"], target["column"]
@@ -175,7 +185,9 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
                           "inventory_complete": has_inventory,
                           "note": None if has_inventory else "只检查了从 SQL 查到的键；没有 JSON 键清单可核对。"})
         for path in candidates:
-            status, reason, evidence = _candidate_decision(path, demands, complete)
+            status, reason, evidence = _candidate_decision(
+                path, demands, complete, incomplete_reason=incomplete_reason,
+            )
             rows.append({"source": source, "column": column, "path": path, "status": status,
                          "reason": reason, "evidence": [_detail(r) for r in evidence[:5]]})
     return {"entries": rows, "targets": summaries}
