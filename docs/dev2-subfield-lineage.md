@@ -68,6 +68,8 @@ $result.pruning.entries | Select-Object path, status, reason
 
 **检查整列是不是 SQL `NULL`，不等于用到了每个键。** 如果 SQL 只写 `e.payload IS NOT NULL`，删掉一个无关键并保持外层 JSON（即使只剩 `{}`），不会改变这个条件。若查询还要返回完整 JSON，或用它去重、分组、连接、排序，就不能只按这个判空条件删键。
 
+同一个 `WHERE` 既要求内置 `get_json_object(e.payload, '$.id') IS NOT NULL`，又排除空字符串或 `{}` 时，取不到 `id` 的空输入本来就过不了筛选。排空条件不会让整列所有键都变成不可剪；`id` 仍不可剪。两个条件用 `OR` 连接、检查的是别的列、或提取函数不是已确认的内置函数时，不作这个推断。
+
 **同一个 JSON 字符串再次解析。** 例如 `get_json_object(get_json_object(e.payload, '$.nested'), '$.k')`。将 `$.nested::json.k` 直接放入 `pruning_targets[].paths`；`::json` 表示真正的再次解析，不是普通对象的点号。上例的 `$.nested` 与 `$.nested::json.k` 不可剪，无关的 `$.unrelated` 可剪。可能同指一个成员的普通对象路径仍保守，不要手工抹掉 `::json` 来换取可剪结论。
 
 Hive 和 Spark 的内置 `JSON_TUPLE` 也可返回一段以后再解析的文本。例如，`LATERAL VIEW json_tuple(e.payload, 'city') g AS city_json` 后面用 `get_json_object(g.city_json, '$.province')` 取结果时，可检查 `$.city::json.province`；本例判为不可剪。同名自定义函数不套用这条规则。
