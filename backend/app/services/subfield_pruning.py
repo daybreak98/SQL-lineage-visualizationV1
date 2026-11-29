@@ -4,6 +4,7 @@ from collections.abc import Mapping
 import json
 import re
 
+from app.services.subfield_hive_path import HIVE_LITERAL_GAP
 from app.services.subfield_result_demands import JSON_REPARSE, collect_result_demands
 from app.services.subfield_result_parser import parse_result_statements
 
@@ -144,7 +145,7 @@ def _reparse_segments(path):
 
 def _overlaps_hive_projection(candidate, read):
     observed = read["path"]
-    wildcard_result_gap = read.get("reason") == "wildcard_result_shape"
+    wildcard_result_gap = read.get("reason") in {"wildcard_result_shape", HIVE_LITERAL_GAP}
     if JSON_REPARSE not in observed:
         return read.get("hive_member_lookup", False) and _overlaps_hive_member_projection(
             candidate, observed, wildcard_result_gap=wildcard_result_gap,
@@ -236,6 +237,8 @@ def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=
             reason = (f"在原 SQL 第 {line} 行，{name} 的第 {argument} 个实参能追到这条 JSON 路径；"
                       "缺少同版本函数怎样使用该参数的说明，不能确认可剪。")
             return "UNKNOWN", reason, gaps
+        if any(gap.get("reason") == HIVE_LITERAL_GAP for gap in gaps):
+            return "UNKNOWN", "Hive 路径有一部分无法精确定位；这段 JSON 仍可能影响结果，不能确认可剪。", gaps
         return "UNKNOWN", "这个路径可能被尚未解析清楚的 SQL 或函数使用，不能确认可剪。", gaps
     if hive:
         projected = [r for r in (*demands["reads"], *demands["gaps"])
@@ -271,13 +274,15 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
         candidates = target.get("paths")
         has_inventory = candidates is not None or _has_inventory(inventories, source, column)
         if candidates is None:
+            observed_paths = [*demands["reads"], *(gap for gap in demands["gaps"]
+                                                   if gap.get("reason") == HIVE_LITERAL_GAP)]
             candidates = [
                 *_known_paths(inventories, source, column),
                 *(u["path"] for u in uses
                   if _same_name(u.get("source"), source) and _same_name(u.get("column"), column)
                   and isinstance(u.get("path"), str) and (typed := decode_candidate(u["path"]))
                   and JSON_REPARSE not in typed),
-                *(path for read in demands["reads"] if read["path"]
+                *(path for read in observed_paths if read["path"]
                   and (path := render_path(read["path"])) is not None
                   and decode_candidate(path) is not None),
             ]

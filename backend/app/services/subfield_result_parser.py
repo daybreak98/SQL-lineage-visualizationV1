@@ -11,12 +11,15 @@ import re
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects import Dialect
+from sqlglot.dialects.hive import Hive
 from sqlglot.dialects.spark import Spark
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import traverse_scope
+from sqlglot.parsers.hive import HiveParser
 from sqlglot.parsers.spark import SparkParser
 from sqlglot.tokens import TokenType
 
+from app.services.subfield_hive_path import as_json_path, written_path
 from app.services.subfield_template_relations import mark_table_templates
 
 
@@ -51,6 +54,24 @@ class _SparkPruningParser(SparkParser):
 
 class _SparkPruningDialect(Spark):
     Parser = _SparkPruningParser
+
+
+def _hive_pruning_json_extract(args):
+    if len(args) != 2:
+        return exp.Anonymous(this="get_json_object", expressions=args)
+    # Hive's SQLGlot builder would normalize away the written second
+    # argument before we could compare it with the native Hive grammar.
+    call = exp.JSONExtractScalar(this=args[0], expression=args[1])
+    call.meta["pruning_hive_get_json_object"] = True
+    return call
+
+
+class _HivePruningParser(HiveParser):
+    FUNCTIONS = {**HiveParser.FUNCTIONS, "GET_JSON_OBJECT": _hive_pruning_json_extract}
+
+
+class _HivePruningDialect(Hive):
+    Parser = _HivePruningParser
 
 
 _WORD = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -471,6 +492,11 @@ def _parse_at(sql: str, start: int, end: int, dialect: Dialect, lines: list[int]
             meta["end"] += start
             meta["line"] = bisect_right(lines, meta["end"])
             meta["col"] = meta["end"] - lines[meta["line"] - 1] + 1
+            if isinstance(dialect, _HivePruningDialect) and isinstance(part, exp.Literal) and part.is_string:
+                raw = sql[meta["start"]:meta["end"] + 1]
+                if raw.startswith("'$"):
+                    # Literal arguments can also be forwarded into a macro.
+                    meta["pruning_hive_written_path"] = written_path(raw)
     return node
 
 
@@ -552,7 +578,8 @@ def _expand_macros(node, macros, dialect):
             )
             for path_read in body.find_all(exp.JSONExtractScalar, exp.JSONExtract):
                 path = path_read.expression
-                if isinstance(path, exp.Literal) and path.is_string:
+                if (not path_read.meta.get("pruning_hive_get_json_object")
+                        and isinstance(path, exp.Literal) and path.is_string):
                     path_read.set("expression", dialect.to_json_path(path))
             return expand(body, (*stack, name))
 
@@ -574,13 +601,29 @@ def _normalize_bigint_cast(node, macros, function_bindings):
             call.replace(cast)
 
 
-_HIVE_LITERAL_MEMBER_PATH = re.compile(
-    r"\s*,\s*'\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[(?:[0-9]{1,9}|\*)\])+'\s*\)",
-    re.ASCII,
-)
+def _finalize_hive_json_paths(node, *, native):
+    for value in list(node.find_all(exp.JSONExtractScalar)):
+        if not value.meta.get("pruning_hive_get_json_object"):
+            continue
+        if not native or isinstance(value.parent, exp.Dot):
+            call = exp.Anonymous(this="get_json_object", expressions=[value.this, value.expression])
+            call.meta.update(value.meta)
+            value.replace(call)
+            continue
+        field = value.expression
+        while isinstance(field, exp.Paren):
+            field = field.this
+        selectors, exact = (field.meta.get("pruning_hive_written_path", ((), False))
+                            if isinstance(field, exp.Literal) else ((), False))
+        if exact:
+            value.set("expression", as_json_path(selectors))
+        else:
+            value.meta["pruning_hive_path_gap"] = selectors
+        if selectors:
+            value.meta["pruning_hive_member_lookup"] = True
 
 
-def _mark_json_text_values(node, sql, *, hive=False):
+def _mark_json_text_values(node, sql):
     for value in node.find_all(exp.JSONExtractScalar, exp.Literal):
         start, end = value.meta.get("start"), value.meta.get("end")
         if start is None or end is None:
@@ -595,11 +638,6 @@ def _mark_json_text_values(node, sql, *, hive=False):
         elif (raw.lower() == "get_json_object" and not isinstance(value.parent, exp.Dot)
                 and set(value.args) == {"this", "expression"}):
             value.meta["pruning_json_text_extraction"] = True
-            if hive and isinstance(value.this, exp.Column) and not value.this.is_star:
-                column_end = value.this.this.meta.get("end")
-                if column_end is not None and _HIVE_LITERAL_MEMBER_PATH.match(sql, column_end + 1):
-                    value.meta["pruning_hive_member_lookup"] = True
-
 
 
 def _mark_json_tuple_text_values(node, sql):
@@ -715,9 +753,11 @@ def _read_external_macros(sql, reader, hive_like):
                 complete = False
             else:
                 # The separate definitions have no coordinates in the ETL
-                # source. Actual arguments retain their original positions.
+                # source. Keep semantic markers about the written Hive
+                # literal; actual arguments retain their own positions.
                 for part in macros[name].body.walk():
-                    part.meta.clear()
+                    for key in ("start", "end", "line", "col"):
+                        part.meta.pop(key, None)
     except (SqlglotError, RecursionError):
         complete = False
     return macros, complete
@@ -862,9 +902,11 @@ def parse_result_statements(
     The optional diagnostic collects only locations and keys, never values.
     """
     spark = dialect.lower() == "spark"
+    hive = dialect.lower() == "hive"
     hive_like = dialect.lower() in {"hive", "spark", "spark2", "databricks"}
     try:
-        reader = _SparkPruningDialect() if spark else Dialect.get_or_raise(dialect)
+        reader = (_SparkPruningDialect() if spark else _HivePruningDialect() if hive
+                  else Dialect.get_or_raise(dialect))
         sql_input, fm_sink = _normalize_freemarker_sink(sql, reader) if hive_like else (sql, None)
         normalized, complete = _normalize(sql_input, hive_like=hive_like)
         task_starts = _export_task_starts(normalized, reader)
@@ -982,9 +1024,10 @@ def parse_result_statements(
             else:
                 supported = False
             if supported:
-                if (dialect.lower() in {"hive", "spark"} and not unresolved_function_ddl
-                        and "get_json_object" not in macros and "get_json_object" not in function_bindings):
-                    _mark_json_text_values(node, sql, hive=dialect.lower() == "hive")
+                native_json = (not unresolved_function_ddl
+                               and "get_json_object" not in macros and "get_json_object" not in function_bindings)
+                if (hive or spark) and native_json:
+                    _mark_json_text_values(node, sql)
                     # A known override of either end cannot prove the text reparse.
                     if external_complete and "json_tuple" not in macros and "json_tuple" not in function_bindings:
                         _mark_json_tuple_text_values(node, sql)
@@ -1008,6 +1051,8 @@ def parse_result_statements(
                     complete &= expanded
                     _normalize_bigint_cast(node, macros, function_bindings)
                 complete &= _mark_template_references(node)
+                if hive:
+                    _finalize_hive_json_paths(node, native=native_json)
                 if spark_layout_configured and _observes_execution_layout(node):
                     complete = False
                 node.meta["pruning_export_task"] = task
