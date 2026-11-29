@@ -113,6 +113,12 @@ _TEMP_FUNCTION = re.compile(
 )
 _ADD = re.compile(r"ADD\s+(?:JAR|FILE|ARCHIVE)\s+\S+", re.I)
 _DROP_MACRO = re.compile(rf"DROP\s+TEMPORARY\s+MACRO\s+(?:IF\s+EXISTS\s+)?({_WORD})", re.I)
+_STATIC_JAR_OPERATION = re.compile(
+    r"(DELETE|ADD)\s+JAR\s+"
+    r"((?:hdfs|viewfs)://(?:[A-Z0-9][A-Z0-9.-]*(?::[0-9]+)?)?"
+    r"(?:/[A-Z0-9_~.-]+)+\.jar)",
+    re.I | re.ASCII,
+)
 _QUALIFIED_IDENTIFIER = re.compile(rf"{_WORD}(?:\.{_WORD}){{1,2}}")
 
 
@@ -278,6 +284,27 @@ def _statement_slices(sql: str, dialect: Dialect):
             first = token.start
     if first is not None:
         yield first, len(sql)
+
+
+def _is_adjacent_jar_replacement(sql, slices, index):
+    """Recognize literal resource management without executing either command."""
+    if index + 1 == len(slices):
+        return False
+    task, start, end = slices[index]
+    next_task, next_start, next_end = slices[index + 1]
+    # Inspect raw spans, not normalized templates. A single semicolon and
+    # whitespace prove adjacency even when exported task markers are invalid.
+    if task != next_task or not re.fullmatch(r";[ \t\r\n]*", sql[end:next_start]):
+        return False
+    deletion = _STATIC_JAR_OPERATION.fullmatch(sql[start:end].rstrip())
+    if not deletion or deletion[1].upper() != "DELETE":
+        return False
+    addition = _STATIC_JAR_OPERATION.fullmatch(sql[next_start:next_end].rstrip())
+    return bool(
+        addition and addition[1].upper() == "ADD"
+        and deletion[2] == addition[2]
+        and not {".", ".."}.intersection(deletion[2].split("/"))
+    )
 
 
 _VIEW_DDL = re.compile(r"CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?VIEW\b", re.I)
@@ -652,11 +679,13 @@ def parse_result_statements(
     current_task = 0
     unbound_sink_is_terminal = False
     unbound_sink_has_closed_prelude = True
+    resource_prelude_open = True
     for index, (task, start, end) in enumerate(slices):
         if task != current_task:
             macros = dict(supplied_macros)
             function_bindings.clear()
             current_task = task
+            resource_prelude_open = True
         statement = normalized[start:end].rstrip()
         if fm_sink is not None and fm_sink.literal is None and end <= fm_sink.offset:
             setting = _SET.fullmatch(statement)
@@ -697,6 +726,13 @@ def parse_result_statements(
                 continue
             if hive_like and _ADD.fullmatch(statement):
                 continue
+            # Replacing a JAR doesn't certify the version described by an
+            # external UDF body. Preserve uncertainty when such SQL is supplied.
+            if (hive_like and resource_prelude_open and not udf_sql
+                    and _is_adjacent_jar_replacement(sql, slices, index)):
+                # The following ADD goes through the existing resource path.
+                continue
+            resource_prelude_open = False
             node = _parse_at(normalized, start, end, reader, lines)
             if hive_like and (drop := _drop_partition_signature(node)):
                 pending_drops.append((task, len(results), drop))
