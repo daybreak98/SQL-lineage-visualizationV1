@@ -91,7 +91,12 @@ _WRITE_ROUTING_SETTINGS = frozenset({
 
 def _operational_setting(setting: re.Match, dialect: str) -> bool:
     key = setting[1].casefold()
-    value = setting.group().partition("=")[2].strip().casefold()
+    raw_value = setting.group().partition("=")[2].strip()
+    value = raw_value.casefold()
+    if key == "hive.strict.checks.large.query":
+        # Hive 2.x admission check, not an input/read setting (HIVE-18552).
+        # Admit only the exact property and literal false in Hive SQL.
+        return dialect == "hive" and setting[1] == key and raw_value == "false"
     if key == "hive.specify.execution.engine.enforce.name":
         return value == ("hive" if dialect == "hive" else "spark")
     if key in {"beacon.hook.schema.consistency.reject.enable", "hive.smart.router.failback.enable"}:
