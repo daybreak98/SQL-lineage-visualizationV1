@@ -1595,6 +1595,68 @@ class Analysis:
                 "path_tokens": [{"kind": token_kind, "value": token_value}
                                 for token_kind, token_value in tokens]}
 
+    def mark_mixed_direct_extracts(self, scope, slots):
+        """Locate each direct value read without treating a raw sibling as a read."""
+        query = scope.expression
+        table = query.args["from_"].this
+        if (type(table) is not exp.Table or table.alias_column_names or self.unknowns or self.ignored_schemas
+                or len(query.selects) != len(self.mappings) or len(slots) != len(self.mappings)
+                or not any(row["kind"] == "WHOLE_RAW" for row in self.mappings)
+                or any(row["kind"] not in {"WHOLE_RAW", "EXTRACT"} for row in self.mappings)):
+            return
+        ref, resolved = scope.selected_sources.get(table.alias_or_name, (None, None))
+        if ref is not table or resolved is not table:
+            return
+        reads = {}
+        for i, use in enumerate(self.uses):
+            if use.get("position"):
+                p = use["position"]
+                reads.setdefault((use["statement"], p["start"], p["end"]), []).append((i, use))
+        for item, row in zip(query.selects, self.mappings):
+            if row["kind"] != "EXTRACT" or type(item) is not exp.Alias or not row["root"] or row["target"] is not None:
+                continue
+            call = item.this
+            if type(call) not in (exp.JSONExtractScalar, exp.JSONExtract):
+                continue
+            col = call.this
+            bound = self.direct_json_relations.get(id(col))
+            if (type(col) is not exp.Column or col.db or col.catalog or not col.table
+                    or bound is None or bound[0] is not scope or bound[1] is not table
+                    or not self.is_unqualified_builtin(call, "get_json_object")):
+                continue
+            function = self.evidence(call)["position"]
+            path = call.expression.meta.get("json_path_position")
+            output = self.identifier_anchor(item.args["alias"], item.alias)
+            tokens = path_tokens(call.expression)
+            if not function or not path or not output or row["position"] != output or not tokens:
+                continue
+            matches = reads.get((self.statement, function["start"], function["end"]), ())
+            if len(matches) != 1:
+                continue
+            i, use = matches[0]
+            binding = use.get("named_source_binding") or {}
+            column, qualifier = binding.get("column_position"), binding.get("qualifier_position")
+            instance = binding.get("relation_instance")
+            value = slots[row["output"].lower()]
+            typed = [{"kind": k, "value": v} for k, v in tokens]
+            if (not column or not qualifier or not instance or binding.get("kind") != "SQL_NAMED_RELATION_COLUMN"
+                    or not function["end"] <= qualifier["start"] < column["start"] < path["start"] < output["start"]
+                    or value.exact is None or value.exact.tokens != tokens or value.exact.column != col.name
+                    or value.exact.source != ".".join(p.name for p in table.parts)
+                    or use.get("binding_status") or use.get("path_derivation") or use.get("json_path_position") != path
+                    or (use["kind"], use["role"], use["clause"], use["path_tokens"], use["source"], use["column"])
+                        != ("EXTRACT", "VALUE", "SELECT", typed, value.exact.source, col.name)):
+                continue
+            row["observed_json_input_endpoint"] = {
+                "version": "declared-json-input-endpoint:1", "semantics": "STATIC_ENDPOINT_ONLY",
+                "schema_basis": "SQL_NAMED_RELATIONS", "input_binding": {"kind": "PHYSICAL_DIRECT"},
+                "use_index": i, "source": use["source"], "column": use["column"], "path_tokens": typed,
+                "function_position": function, "json_path_position": path, "column_position": column,
+                "qualifier_position": qualifier, "terminal": {"column_position": column, "relation_instance": instance},
+                "consumer": {**{k: row[k] for k in ("statement", "scope", "slot")}, "output_position": output},
+                "value_equivalence_verified": False, "rowset_verified": False, "pruning_authorized": False,
+            }
+
     def mark_direct_extracts(self, scope, slots, *, filter_site=None):
         """Publish slot witnesses together, only for a closed direct-base projection."""
         source = scope.expression.args["from_"].this
@@ -2230,6 +2292,7 @@ class Analysis:
                     self.projection_slot_counts = {scope_ids[s]: len(s.expression.selects) for s in scopes}
                 if self.locally_reviewable_projection_only and len(scopes) == 1 and not query.args.get("with_"):
                     self.mark_direct_extracts(scopes[0], outputs[scopes[0]])
+                    self.mark_mixed_direct_extracts(scopes[0], outputs[scopes[0]])
                 elif filter_site:
                     self.mark_direct_extracts(scopes[0], outputs[scopes[0]], filter_site=filter_site)
             if not self.unknowns:

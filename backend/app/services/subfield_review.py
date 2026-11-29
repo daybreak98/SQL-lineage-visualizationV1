@@ -129,6 +129,55 @@ def _group_demands(entries):
     ]
 
 
+def _mixed_direct_demands(result, mappings):
+    """Use the exact original use/consumer from the current analyzed response."""
+    coverage = result["coverage"]
+    size = (coverage.get("projection_slot_counts") or {}).get("1:1", 0)
+    if (coverage.get("dialect") != "spark" or coverage.get("parsed") is not True or coverage.get("partial")
+            or coverage.get("locally_reviewable_projection_only") is not True or result["unknowns"]
+            or size != len(mappings) or not mappings or len(result["uses"]) != size
+            or not any(row and row["kind"] == "WHOLE_RAW" for row in mappings.values())
+            or set(mappings) != {(1, "1:1", slot) for slot in range(1, size + 1)}):
+        return {}
+    entries, used = {}, set()
+    for key, mapping in mappings.items():
+        if not mapping or not mapping["root"] or mapping["target"] is not None:
+            return {}
+        if mapping["kind"] == "WHOLE_RAW":
+            continue
+        proof = mapping.get("observed_json_input_endpoint")
+        if (mapping["kind"] != "EXTRACT" or not proof or mapping.get("port_reads")
+                or proof.get("version") != "declared-json-input-endpoint:1"
+                or proof.get("input_binding") != {"kind": "PHYSICAL_DIRECT"}
+                or proof.get("semantics") != "STATIC_ENDPOINT_ONLY"
+                or any(proof.get(k) is not False for k in
+                       ("value_equivalence_verified", "rowset_verified", "pruning_authorized"))
+                or _port(proof["consumer"]) != key
+                or proof["consumer"]["output_position"] != mapping.get("position")
+                or len(mapping["inputs"]) != 1):
+            return {}
+        i = proof["use_index"]
+        if type(i) is not int or i in used or not 0 <= i < len(result["uses"]):
+            return {}
+        use = result["uses"][i]
+        src = {k: proof[k] for k in ("source", "column", "path_tokens")}
+        binding = use.get("named_source_binding") or {}
+        if ((use["statement"], use["kind"], use["role"], use["clause"]) != (key[0], "EXTRACT", "VALUE", "SELECT")
+                or any(use[k] != v or mapping["inputs"][0][k] != v for k, v in src.items())
+                or use.get("binding_status") or use.get("path_derivation")
+                or use.get("position") != proof["function_position"]
+                or use.get("json_path_position") != proof["json_path_position"]
+                or binding.get("kind") != TERMINAL_BINDING or binding.get("scope") != key[1]
+                or binding.get("column_position") != proof["column_position"]
+                or binding.get("qualifier_position") != proof["qualifier_position"]
+                or binding.get("relation_instance") != proof["terminal"]["relation_instance"]):
+            return {}
+        used.add(i)
+        entries[key] = {"protected_output": dict(zip(PORT_FIELDS, key)), **src, "port_reads": [],
+                        "observed_json_input_endpoint": proof}
+    return entries
+
+
 def _ambiguous_legacy_key(key):
     # Do not interpret or rewrite the string. These spellings need explicit
     # literal intent before they can support an absence result.
@@ -140,6 +189,18 @@ def _explicit_literal_identities(candidates):
     return {(c["source"], c["column"], key)
             for c in candidates if c.get("key_format") == "literal_key"
             for key in c["keys"] if isinstance(key, str)}
+
+
+def _named_relation_site(use):
+    binding = use.get("named_source_binding") or {}
+    instance = binding.get("relation_instance") or {}
+    anchor = instance.get("declaration_position") or {}
+    scope = instance.get("declaration_scope")
+    start, end = anchor.get("start"), anchor.get("end")
+    if (binding.get("kind") == TERMINAL_BINDING and instance.get("statement") == use["statement"]
+            and scope and binding.get("scope") == scope
+            and type(start) is int and type(end) is int and 0 <= start < end):
+        return use["statement"], scope, start, end
 
 
 def _candidate_assessment(result, review, mappings, candidates, direct):
@@ -196,14 +257,23 @@ def _candidate_assessment(result, review, mappings, candidates, direct):
         )
 
     remaining = []
-    observed = {}
+    sql_reads = {}
+    instance_reads = {}
+    located_instances = {}
     for use in result["uses"]:
         carrier = (use.get("source"), use.get("column"))
         tokens = use.get("path_tokens")
         if use.get("kind") == "EXTRACT" and use.get("role") == "VALUE":
             if not tokens or any(token["kind"] != "key" for token in tokens):
                 return unknown("UNSUPPORTED_PATH")
-            observed.setdefault(carrier, set()).add(tokens[0]["value"])
+            sql_reads.setdefault(carrier, set()).add(tokens[0]["value"])
+            site = _named_relation_site(use)
+            if site is not None:
+                instance_reads.setdefault(site, set()).add(tokens[0]["value"])
+                pos = use.get("position")
+                if pos:
+                    original = (use["statement"], pos["start"], pos["end"])
+                    located_instances[original] = None if original in located_instances else site
         elif (use.get("kind"), use.get("role"), tokens) == ("WHOLE_RAW", "CARRIER", []):
             position = use.get("position") or {}
             if (carrier, position.get("start"), position.get("end")) not in verified_reads:
@@ -225,12 +295,28 @@ def _candidate_assessment(result, review, mappings, candidates, direct):
     if remaining:
         return unknown("UNVERIFIED_CARRIER_USE")
 
-    closed = {(d["source"], d["column"]) for d in demands}
+    selected_reads = {}
+    selected_vetoes = {}
     for demand in demands:
         path = demand["path_tokens"]
         if any(token["kind"] != "key" for token in path):
             return unknown("UNSUPPORTED_PATH")
-        observed.setdefault((demand["source"], demand["column"]), set()).add(path[0]["value"])
+        carrier = (demand["source"], demand["column"])
+        selected_reads.setdefault(carrier, set()).add(path[0]["value"])
+        # No spelling proves that two reads on the same actual relation
+        # instance access distinct physical columns. Use real occurrence
+        # anchors only, and only to deny absence.
+        proof = demand.get("observed_json_input_endpoint")
+        legacy = demand.get("direct_extract_read")
+        site = None
+        if proof is not None:
+            site = _named_relation_site(result["uses"][proof["use_index"]])
+        elif legacy is not None:
+            pos = legacy["position"]
+            site = located_instances.get((demand["protected_output"]["statement"], pos["start"], pos["end"]))
+        if site is not None:
+            selected_vetoes.setdefault(carrier, set()).update(instance_reads.get(site, ()))
+    closed = selected_reads.keys()
 
     # Compare only spellings from the verified SQL projection. This index is
     # for explanations; aliases, identifier quoting and catalog identity
@@ -267,8 +353,16 @@ def _candidate_assessment(result, review, mappings, candidates, direct):
             seen.add(identity)
             if identity not in explicit_literals and _ambiguous_legacy_key(key):
                 status, reason = "UNKNOWN", "AMBIGUOUS_KEY_FORMAT"
-            elif carrier in closed and key in observed.get(carrier, ()):
+            elif key in selected_reads.get(carrier, ()):
                 status, reason = "OBSERVED", "OVERLAPS_OBSERVED_PATH"
+            elif key in sql_reads.get(carrier, ()):
+                # A sibling only blocks an absence classification. It cannot
+                # substitute for a read bound to the actual protected root.
+                status, reason = "UNKNOWN", "READ_OUTSIDE_SELECTED_OUTPUTS"
+            elif key in selected_vetoes.get(carrier, ()):
+                # We have not proved this sibling is a different actual
+                # column. No read is promoted by this check.
+                status, reason = "UNKNOWN", "SAME_INSTANCE_COLUMN_DISTINCTNESS_UNVERIFIED"
             elif carrier not in closed:
                 status, reason = "UNKNOWN", carrier_reason
             elif not projection_scope_closed:
@@ -356,7 +450,7 @@ def build_review(result, protected_outputs, candidate_keys=None) -> dict:
         key = _port(mapping)
         # A duplicated port cannot prove a uniquely bound producer.
         mappings[key] = None if key in mappings else mapping
-    direct = _closed_direct_demands(result, mappings)
+    direct = _closed_direct_demands(result, mappings) or _mixed_direct_demands(result, mappings)
     entries = []
     for key in dict.fromkeys(_port(port) for port in protected_outputs):
         port = dict(zip(PORT_FIELDS, key))
