@@ -1,0 +1,415 @@
+{
+  "request": {
+    "dialect": "spark",
+    "sql": "INSERT INTO demo.sink (tier)\nSELECT get_json_object(p.payload, '$.tier') AS tier FROM demo.events p\nWHERE get_json_object(p.payload, p.dynamic_key) = 'keep';\nINSERT INTO demo.sink (tier)\nSELECT get_json_object(p.payload, '$.tier') AS tier FROM demo.events p;"
+  },
+  "response": {
+    "uses": [
+      {
+        "source": "demo.events",
+        "column": "payload",
+        "path": "$.tier",
+        "path_tokens": [
+          {
+            "kind": "key",
+            "value": "tier"
+          }
+        ],
+        "role": "VALUE",
+        "clause": "SELECT",
+        "kind": "EXTRACT",
+        "statement": 1,
+        "position": {
+          "start": 36,
+          "end": 51,
+          "line": 2,
+          "column_end": 22
+        },
+        "expression": "GET_JSON_OBJECT(p.payload, '$.tier')",
+        "named_source_binding": {
+          "kind": "SQL_NAMED_RELATION_COLUMN",
+          "scope": "1:1",
+          "column_position": {
+            "start": 54,
+            "end": 61,
+            "line": 2,
+            "column_end": 32
+          },
+          "qualifier_position": {
+            "start": 52,
+            "end": 53,
+            "line": 2,
+            "column_end": 24
+          },
+          "relation_instance": {
+            "statement": 1,
+            "declaration_scope": "1:1",
+            "name": "p",
+            "declaration_position": {
+              "start": 98,
+              "end": 99,
+              "line": 2,
+              "column_end": 70
+            },
+            "table_part_positions": [
+              {
+                "start": 86,
+                "end": 90,
+                "line": 2,
+                "column_end": 61
+              },
+              {
+                "start": 91,
+                "end": 97,
+                "line": 2,
+                "column_end": 68
+              }
+            ]
+          }
+        },
+        "json_path_position": {
+          "start": 63,
+          "end": 71,
+          "line": 2,
+          "column_end": 42
+        }
+      },
+      {
+        "source": "demo.events",
+        "column": "dynamic_key",
+        "path": "$",
+        "path_tokens": [],
+        "role": "CONDITION",
+        "clause": "WHERE",
+        "kind": "WHOLE_RAW",
+        "statement": 1,
+        "position": {
+          "start": 135,
+          "end": 146,
+          "line": 3,
+          "column_end": 46
+        },
+        "expression": "p.dynamic_key"
+      },
+      {
+        "source": "demo.events",
+        "column": "payload",
+        "path": "$.tier",
+        "path_tokens": [
+          {
+            "kind": "key",
+            "value": "tier"
+          }
+        ],
+        "role": "VALUE",
+        "clause": "SELECT",
+        "kind": "EXTRACT",
+        "statement": 2,
+        "position": {
+          "start": 194,
+          "end": 209,
+          "line": 5,
+          "column_end": 22
+        },
+        "expression": "GET_JSON_OBJECT(p.payload, '$.tier')",
+        "named_source_binding": {
+          "kind": "SQL_NAMED_RELATION_COLUMN",
+          "scope": "2:1",
+          "column_position": {
+            "start": 212,
+            "end": 219,
+            "line": 5,
+            "column_end": 32
+          },
+          "qualifier_position": {
+            "start": 210,
+            "end": 211,
+            "line": 5,
+            "column_end": 24
+          },
+          "relation_instance": {
+            "statement": 2,
+            "declaration_scope": "2:1",
+            "name": "p",
+            "declaration_position": {
+              "start": 256,
+              "end": 257,
+              "line": 5,
+              "column_end": 70
+            },
+            "table_part_positions": [
+              {
+                "start": 244,
+                "end": 248,
+                "line": 5,
+                "column_end": 61
+              },
+              {
+                "start": 249,
+                "end": 255,
+                "line": 5,
+                "column_end": 68
+              }
+            ]
+          }
+        },
+        "json_path_position": {
+          "start": 221,
+          "end": 229,
+          "line": 5,
+          "column_end": 42
+        }
+      }
+    ],
+    "mappings": [
+      {
+        "scope": "1:1",
+        "root": true,
+        "target": "demo.sink (tier)",
+        "slot": 1,
+        "output": "tier",
+        "kind": "EXTRACT",
+        "generator_ports": [],
+        "inputs": [
+          {
+            "source": "demo.events",
+            "column": "payload",
+            "path": "$.tier",
+            "path_tokens": [
+              {
+                "kind": "key",
+                "value": "tier"
+              }
+            ]
+          }
+        ],
+        "statement": 1,
+        "position": {
+          "start": 76,
+          "end": 80,
+          "line": 2,
+          "column_end": 51
+        },
+        "expression": "GET_JSON_OBJECT(p.payload, '$.tier') AS tier"
+      },
+      {
+        "scope": "2:1",
+        "root": true,
+        "target": "demo.sink (tier)",
+        "slot": 1,
+        "output": "tier",
+        "kind": "EXTRACT",
+        "generator_ports": [],
+        "inputs": [
+          {
+            "source": "demo.events",
+            "column": "payload",
+            "path": "$.tier",
+            "path_tokens": [
+              {
+                "kind": "key",
+                "value": "tier"
+              }
+            ]
+          }
+        ],
+        "statement": 2,
+        "position": {
+          "start": 234,
+          "end": 238,
+          "line": 5,
+          "column_end": 51
+        },
+        "expression": "GET_JSON_OBJECT(p.payload, '$.tier') AS tier"
+      }
+    ],
+    "unknowns": [
+      {
+        "code": "UNSUPPORTED_JSON_PATH",
+        "clause": "WHERE",
+        "inputs": [
+          {
+            "source": "demo.events",
+            "column": "payload",
+            "path": "$",
+            "path_tokens": []
+          }
+        ],
+        "statement": 1,
+        "position": {
+          "start": 106,
+          "end": 121,
+          "line": 3,
+          "column_end": 21
+        },
+        "expression": "GET_JSON_OBJECT(p.payload, p.dynamic_key)"
+      },
+      {
+        "code": "CROSS_STATEMENT_BINDING_UNVERIFIED",
+        "statement": null,
+        "position": null
+      }
+    ],
+    "generators": [],
+    "opaque_call_arguments": [],
+    "windows": [],
+    "row_selections": [],
+    "coverage": {
+      "parsed": true,
+      "partial": false,
+      "recovered": 0,
+      "complete": false,
+      "analysis_status": "ANALYSIS_INCOMPLETE",
+      "locally_reviewable_projection_only": false,
+      "fragment_supported": false,
+      "source_boundary": "SQL_NAMED_RELATIONS",
+      "catalog_verified": false,
+      "engine_semantics_verified": false,
+      "source_schema_binding": {
+        "basis": "CALLER_DECLARATION",
+        "applied": {},
+        "ignored": {},
+        "not_applied": []
+      },
+      "dialect": "spark",
+      "sqlglot": "30.31.0",
+      "sql_sha256": "0c471bcc9fd26099508b87620c5c382b33c6e2c49a8c6b386cc23c08100dfe7d"
+    },
+    "etl_write_scope": {
+      "version": "etl-write-scope:1",
+      "basis": "STATIC_SQL_NAMED_BINDING",
+      "statement_census": "PARSED",
+      "runtime_binding_verified": false,
+      "writes": [
+        {
+          "statement": 1,
+          "branch": 1,
+          "target": "demo.sink",
+          "target_position": {
+            "start": 17,
+            "end": 21,
+            "line": 1,
+            "column_end": 21
+          },
+          "status": "UNKNOWN",
+          "reason": "VALUE_OR_CONTROL_NOT_CLOSED",
+          "columns": [
+            {
+              "ordinal": 1,
+              "name": "tier",
+              "position": {
+                "start": 23,
+                "end": 27,
+                "line": 1,
+                "column_end": 27
+              },
+              "query_output": {
+                "statement": 1,
+                "scope": "1:1",
+                "slot": 1
+              },
+              "value": {
+                "status": "STATIC_SCOPE_CLOSED",
+                "use_indices": [
+                  0
+                ],
+                "producer_edges": [],
+                "gaps": []
+              }
+            }
+          ],
+          "control": {
+            "status": "UNKNOWN",
+            "use_indices": [
+              1
+            ],
+            "producer_edges": [],
+            "gaps": [
+              {
+                "reason": "JSON_PATH_UNRESOLVED",
+                "position": {
+                  "start": 106,
+                  "end": 121,
+                  "line": 3,
+                  "column_end": 21
+                },
+                "inputs": [
+                  {
+                    "source": "demo.events",
+                    "column": "payload",
+                    "path": "$",
+                    "path_tokens": []
+                  }
+                ]
+              }
+            ],
+            "predicates": [
+              {
+                "scope": "1:1",
+                "operand_position": {
+                  "start": 106,
+                  "end": 121,
+                  "line": 3,
+                  "column_end": 21
+                },
+                "literal_position": {
+                  "start": 150,
+                  "end": 156,
+                  "line": 3,
+                  "column_end": 56
+                }
+              }
+            ]
+          }
+        },
+        {
+          "statement": 2,
+          "branch": 1,
+          "target": "demo.sink",
+          "target_position": {
+            "start": 175,
+            "end": 179,
+            "line": 4,
+            "column_end": 21
+          },
+          "status": "STATIC_SCOPE_CLOSED",
+          "reason": null,
+          "columns": [
+            {
+              "ordinal": 1,
+              "name": "tier",
+              "position": {
+                "start": 181,
+                "end": 185,
+                "line": 4,
+                "column_end": 27
+              },
+              "query_output": {
+                "statement": 2,
+                "scope": "2:1",
+                "slot": 1
+              },
+              "value": {
+                "status": "STATIC_SCOPE_CLOSED",
+                "use_indices": [
+                  2
+                ],
+                "producer_edges": [],
+                "gaps": []
+              }
+            }
+          ],
+          "control": {
+            "status": "STATIC_SCOPE_CLOSED",
+            "use_indices": [],
+            "producer_edges": [],
+            "gaps": [],
+            "predicates": []
+          }
+        }
+      ],
+      "temporary_views": [],
+      "unverified_statements": []
+    }
+  }
+}

@@ -8,6 +8,7 @@ import { graphFacts } from './graph-model.mjs';
 import { layeredGraphFacts } from './layered-graph.mjs';
 import { ReactGraph } from './ReactGraph';
 import { AnalysisReports, ReviewSummary } from './EvidenceReports';
+import EtlWriteScope from './EtlWriteScope';
 import { layeredSQL, twoJsonSQL } from './workbench.mjs';
 import archive from './archive-example.json';
 import coupon from './coupon-window-example.json';
@@ -554,6 +555,8 @@ export default function SubfieldWorkbench() {
         </div>}
         {error && <p id="error" role="alert">{error}</p>}
       </form>
+      {analysisSnapshot && positionIndex && sql === submitted &&
+        <EtlWriteScope receipt={analysisSnapshot.rawResponse} index={positionIndex} locate={locateEvidence} />}
       {result && <section className="j-task-summary" aria-labelledby="j-task-heading" aria-busy={busy}>
         <h2 id="j-task-heading" className="j-task-heading">本次核查结论</h2>
         <p role="status">{analysisStatusText(result, task.observed.length > 0)}</p>
