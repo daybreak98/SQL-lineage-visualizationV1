@@ -1,0 +1,147 @@
+"""Decide JSON deletion against the final result, not against all SQL mentions."""
+
+from collections.abc import Mapping
+import json
+import re
+
+from app.services.subfield_result_demands import collect_result_demands
+from app.services.subfield_result_parser import parse_result_statements
+
+
+_MEMBER = re.compile(r"\.([^\W]+)")
+_INDEX = re.compile(r"\[(0|[1-9]\d*)\]")
+_SINGLE_QUOTED = re.compile(r"\['((?:[^'\\]|\\['\\])*)'\]")
+_DECODER = json.JSONDecoder()
+
+
+def decode_candidate(path):
+    """Return typed JSONPath components; quoted dots are not separators."""
+    if not path.startswith("$") or not 1 < len(path) <= 1024:
+        return None
+    i, tokens = 1, []
+    while i < len(path):
+        if m := _MEMBER.match(path, i):
+            tokens.append(("key", m[1]))
+            i = m.end()
+        elif m := _INDEX.match(path, i):
+            tokens.append(("index", int(m[1])))
+            i = m.end()
+        elif m := _SINGLE_QUOTED.match(path, i):
+            tokens.append(("key", re.sub(r"\\(['\\])", r"\1", m[1])))
+            i = m.end()
+        elif path.startswith('["', i):
+            try:
+                key, end = _DECODER.raw_decode(path, i + 1)
+            except ValueError:
+                return None
+            if path[end:end + 1] != "]":
+                return None
+            tokens.append(("key", key))
+            i = end + 1
+        else:
+            return None
+    return tuple(tokens)
+
+
+def render_path(tokens):
+    pieces = ["$"]
+    for kind, value in tokens:
+        if kind == "key":
+            if re.fullmatch(r"[^\W]+", value):
+                pieces.append("." + value)
+            else:
+                pieces.append("[" + json.dumps(value, ensure_ascii=False) + "]")
+        elif kind == "index":
+            pieces.append(f"[{value}]")
+        elif kind == "any_element":
+            pieces.append("[*]")
+        else:
+            return None
+    return "".join(pieces)
+
+
+def _component_matches(a, b):
+    return a == b or {a[0], b[0]} == {"index", "any_element"}
+
+
+def _interferes(candidate, observed):
+    """Do paths overlap or can deleting an array entry shift the read index?"""
+    for i, (left, right) in enumerate(zip(candidate, observed)):
+        if _component_matches(left, right):
+            continue
+        return (i + 1 == len(candidate) and left[0] == right[0] == "index"
+                and left[1] < right[1])
+    return True
+
+
+def _same_name(left, right):
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    left = left.replace(chr(96), "").replace('"', "")
+    right = right.replace(chr(96), "").replace('"', "")
+    return left.casefold() == right.casefold()
+
+
+def _known_paths(inventories, source, column):
+    for table, cols in inventories.items():
+        if _same_name(table, source):
+            for name, paths in cols.items():
+                if _same_name(name, column):
+                    yield from paths
+
+
+def _has_inventory(inventories, source, column):
+    return any(_same_name(table, source) and any(_same_name(name, column) for name in cols)
+               for table, cols in inventories.items())
+
+
+def _candidate_decision(path, demands, parsed):
+    candidate = decode_candidate(path)
+    if candidate is None:
+        return "UNKNOWN", "无法识别这条 JSON 路径，请使用具体的键名或数组下标。", []
+    reads = [r for r in demands["reads"] if _interferes(candidate, r["path"])]
+    if reads:
+        reason = ("最终结果或决定结果的条件读取了整段 JSON，不能只保留其中几个键。"
+                  if any(not r["path"] for r in reads)
+                  else "这个路径会影响最终返回的值，或影响哪些记录进入最终结果。")
+        return "KEEP", reason, reads
+    gaps = [r for r in demands["gaps"] if _interferes(candidate, r["path"])]
+    if gaps:
+        return "UNKNOWN", "这个路径可能被尚未解析清楚的 SQL 或函数使用，不能确认可剪。", gaps
+    if not parsed or not demands["complete"]:
+        return "UNKNOWN", "没有完整追清最终结果的来源，不能确认可剪。", []
+    return "PRUNE", "沿最终结果往回追，没有发现该路径会影响返回值或返回的记录。", []
+
+
+def _detail(record):
+    return {"path": render_path(record["path"]), "line": record.get("line"),
+            "reason": record.get("reason")}
+
+
+def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping, uses, *, udf_sql=None):
+    parsed_statements, complete = parse_result_statements(sql, dialect, udf_sql=udf_sql)
+    rows, summaries = [], []
+    for target in targets:
+        source, column = target["source"], target["column"]
+        demands = collect_result_demands(parsed_statements, source, column, source_schemas=schemas)
+        candidates = target.get("paths")
+        has_inventory = candidates is not None or _has_inventory(inventories, source, column)
+        if candidates is None:
+            candidates = [
+                *_known_paths(inventories, source, column),
+                *(u["path"] for u in uses
+                  if _same_name(u.get("source"), source) and _same_name(u.get("column"), column)
+                  and isinstance(u.get("path"), str) and decode_candidate(u["path"])),
+                *(path for read in demands["reads"] if read["path"]
+                  and (path := render_path(read["path"])) is not None
+                  and decode_candidate(path) is not None),
+            ]
+        candidates = list(dict.fromkeys(candidates))
+        summaries.append({"source": source, "column": column, "candidate_count": len(candidates),
+                          "inventory_complete": has_inventory,
+                          "note": None if has_inventory else "只检查了从 SQL 查到的键；没有 JSON 键清单可核对。"})
+        for path in candidates:
+            status, reason, evidence = _candidate_decision(path, demands, complete)
+            rows.append({"source": source, "column": column, "path": path, "status": status,
+                         "reason": reason, "evidence": [_detail(r) for r in evidence[:5]]})
+    return {"entries": rows, "targets": summaries}

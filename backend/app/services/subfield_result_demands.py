@@ -1,0 +1,419 @@
+"""Backward demand walk from final result values and row controls."""
+from collections.abc import Mapping
+
+from sqlglot import exp
+from sqlglot.jsonpath import parse as parse_path
+from sqlglot.optimizer.scope import Scope, build_scope
+
+
+def _name(x):
+    return str(x or "").strip().replace(chr(96), "").replace('"', "").lower()
+
+
+def _table(t):
+    return ".".join(_name(p.name) for p in t.parts)
+
+
+def _tokens(node):
+    if isinstance(node, exp.Literal) and node.is_string:
+        try:
+            node = parse_path(node.this)
+        except ValueError:
+            return None
+    if not isinstance(node, exp.JSONPath) or not node.expressions or not isinstance(node.expressions[0], exp.JSONPathRoot):
+        return None
+    out = []
+    for p in node.expressions[1:]:
+        if isinstance(p, exp.JSONPathKey) and isinstance(p.this, str):
+            out.append(("key", p.this))
+        elif isinstance(p, exp.JSONPathSubscript) and type(p.this) is int and p.this >= 0:
+            out.append(("index", p.this))
+        else:
+            return None
+    return tuple(out)
+
+
+class _Walker:
+    def __init__(self, source, column, schemas):
+        self.target, self.column = _name(source), _name(column)
+        self.schemas = {}
+        for table, spec in (schemas or {}).items():
+            columns = spec.get("columns") if isinstance(spec, Mapping) else spec
+            if not isinstance(columns, (Mapping, list, tuple, set)):
+                continue
+            complete = (isinstance(spec, Mapping) and spec.get("complete") is True
+                        and all(isinstance(spec.get(k), str) and spec[k].strip()
+                                for k in ("version", "evidence")))
+            names = {_name(c.get("name") if isinstance(c, Mapping) else c) for c in columns}
+            self.schemas[_name(table)] = (names, complete)
+        self.ambiguous_target = False
+        self.reads, self.gaps = [], []
+        self.scopes, self.definitions, self.links = {}, {}, {}
+        self.rows_seen, self.values_seen, self.slots_seen, self.binding = set(), set(), set(), set()
+        self.found = False
+
+    def note(self, path, node, reason, gap=False):
+        line = next((n.meta["line"] for n in node.walk() if n.meta.get("line")), None) if node is not None else None
+        evidence = self.gaps if gap else self.reads
+        row = dict(path=path, line=line, reason=reason)
+        if row not in evidence:
+            evidence.append(row)
+
+    def register(self, query):
+        root = build_scope(query)
+        if root:
+            for scope in root.traverse():
+                self.scopes[id(scope.expression)] = scope
+                for _, source in scope.selected_sources.values():
+                    if isinstance(source, exp.Table) and _table(source) in self.definitions:
+                        self.links[id(source)] = self.definitions[_table(source)]
+        return root
+
+    def sources(self, scope):
+        relations = dict(scope.lateral_sources)
+        relations.update({k: s for k, (_, s) in scope.selected_sources.items()})
+        return {_name(k): self.links.get(id(s), s) for k, s in relations.items()}
+
+    def target_match(self, table):
+        other = _table(table)
+        if other == self.target or ("." not in self.target and other.rsplit(".", 1)[-1] == self.target):
+            return -1 if self.ambiguous_target else 1
+        return -1 if self.target.endswith("." + other) else 0
+
+    @staticmethod
+    def branches(scope):
+        return getattr(scope, "set_operation_scopes", getattr(scope, "union_scopes", []))
+
+    @staticmethod
+    def names(scope):
+        return ([_name(x) for x in scope.outer_columns] if scope.outer_columns else
+                [None if p.is_star else _name(p.alias_or_name) for p in scope.expression.selects])
+
+    def star_sources(self, scope, projection):
+        qualifier = _name(projection.table) if isinstance(projection, exp.Column) else ""
+        return [s for k, s in self.sources(scope).items() if not qualifier or k == qualifier]
+
+    def can_bind(self, relation, name):
+        if isinstance(relation, exp.Table):
+            columns, complete = self.schemas.get(_table(relation), (set(), False))
+            if name in columns or (self.target_match(relation) and name == self.column):
+                return True
+            return False if complete else None
+        key = id(relation), name
+        if key in self.binding:
+            return None
+        self.binding.add(key)
+        try:
+            names = self.names(relation)
+            if name in names:
+                return True
+            if None in names:
+                results = [self.can_bind(r, name) for p in relation.expression.selects if p.is_star
+                           for r in self.star_sources(relation, p)]
+                return True if True in results else None if None in results else False
+            return False
+        finally:
+            self.binding.remove(key)
+
+    def relation(self, relation, slot, path, mode, evidence, reason):
+        if isinstance(relation, Scope):
+            self.select(relation, slot, path, mode, evidence, reason)
+        elif (slot is None or slot == self.column) and self.target_match(relation):
+            exact = self.target_match(relation) == 1
+            self.note(path, evidence, reason if exact else "unqualified_source", not exact or mode != "read")
+
+    def select(self, scope, slot=None, path=(), mode="read", evidence=None, reason="final_projection"):
+        key = id(scope), slot, path, mode, reason
+        if key in self.slots_seen:
+            return
+        self.slots_seen.add(key)
+        query = scope.expression
+        self.rows(scope)
+        branches = self.branches(scope)
+        if branches:
+            if isinstance(slot, str):
+                names = self.names(scope)
+                if slot in names and None not in names:
+                    slot = names.index(slot)
+                else:
+                    slot, mode = None, "gap"
+            if isinstance(slot, int) and any(None in self.names(s) for s in branches):
+                slot, mode = None, "gap"
+            if query.args.get("by_name") and slot is not None:
+                slot = self.names(scope)[slot] if isinstance(slot, int) and 0 <= slot < len(self.names(scope)) else None
+            for branch in branches:
+                self.select(branch, slot, path, mode, evidence, reason)
+            return
+        if isinstance(query, exp.Lateral):
+            call = query.this
+            if not self.json_tuple(call):
+                self.value(call, scope, (), "opaque", evidence, reason)
+                return
+            args = call.expressions
+            for n, field in enumerate(args[1:]):
+                if slot is not None and slot != n and slot != (self.names(scope) + [None] * len(args))[n]:
+                    continue
+                self.extract(args[0], field, scope, path, mode, evidence or call, reason, key_literal=True)
+            return
+        if not isinstance(query, exp.Select):
+            return
+        projections = query.selects
+        if isinstance(slot, int) and (not 0 <= slot < len(projections) or any(p.is_star for p in projections[:slot + 1])):
+            self.select(scope, None, path, "gap", evidence, "unbound_output_slot")
+            return
+        explicit = {n for n, name in enumerate(self.names(scope)) if slot is not None and slot == name}
+        for n, p in enumerate(projections):
+            if p.is_star:
+                if isinstance(slot, int):
+                    continue
+                star = p.this if isinstance(p, exp.Column) else p
+                exclusions = {
+                    _name(node.name) for node in star.args.get("except_") or []
+                    if isinstance(node, exp.Column) and not node.table and not node.is_star
+                }
+                for relation in self.star_sources(scope, p):
+                    if slot in exclusions or (slot is None and isinstance(relation, exp.Table)
+                                              and self.column in exclusions):
+                        continue
+                    binding = True if slot is None else self.can_bind(relation, slot)
+                    if binding is False or (explicit and binding is not True):
+                        continue
+                    self.relation(relation, slot, path, "gap" if explicit or any(star.args.values()) else mode,
+                                  evidence or p, reason)
+            elif slot is None or slot == n or n in explicit:
+                self.value(p, scope, path, mode, evidence, reason)
+
+    def col(self, node, scope, path, mode, evidence, reason, alias_first):
+        name, qualifier = _name(node.name), _name(node.table)
+        sources = self.sources(scope)
+        alias_collision = False
+        if alias_first and not qualifier:
+            aliases = [p for p in scope.expression.selects if isinstance(p, exp.Alias) and _name(p.alias) == name]
+            if aliases:
+                # GROUP BY resolves an existing input before a SELECT alias.
+                # HAVING behavior varies by engine: preserve both feasible
+                # origins as localized gaps when a same-named input exists.
+                input_context = reason in {"group_control", "having_control"}
+                bindings = [self.can_bind(s, name) for s in sources.values()] if input_context else []
+                input_possible = any(binding is not False for binding in bindings)
+                group_input_proven = reason == "group_control" and True in bindings
+                if not group_input_proven:
+                    for p in aliases:
+                        self.value(p.this, scope, path, "gap" if input_possible else mode,
+                                   evidence or node, reason)
+                if not input_possible:
+                    return
+                alias_collision = not group_input_proven
+        if not qualifier and isinstance(scope.expression, exp.Select):
+            # A preceding result alias is a possible lexical source when no
+            # physical column is known to shadow it (Spark lateral aliases).
+            projection = node
+            while projection.parent is not None and projection.parent is not scope.expression:
+                projection = projection.parent
+            previous = []
+            for item in scope.expression.selects:
+                if item is projection:
+                    bindings = [self.can_bind(s, name) for s in sources.values()]
+                    if True not in bindings:
+                        for alias in previous:
+                            self.value(alias.this, scope, path, "gap" if None in bindings else mode,
+                                       evidence or node, reason)
+                    break
+                if isinstance(item, exp.Alias) and _name(item.alias) == name:
+                    previous.append(item)
+        if qualifier:
+            if qualifier in sources:
+                self.relation(sources[qualifier], name, path, mode, evidence or node, reason)
+                return
+        else:
+            candidates = [s for s in sources.values() if self.can_bind(s, name) is not False]
+            if candidates:
+                explicit = [s for s in candidates if isinstance(s, Scope) and isinstance(s.expression, exp.Lateral)]
+                if explicit and name != self.column and all(
+                    isinstance(s, exp.Table) or s in explicit for s in candidates
+                ):
+                    candidates = explicit
+                for relation in candidates:
+                    self.relation(relation, name, path, mode if len(candidates) == 1 and not alias_collision else "gap",
+                                  evidence or node, reason)
+                return
+        if scope.parent and (scope.can_be_correlated or isinstance(scope.expression, exp.Lateral)):
+            self.col(node, scope.parent, path, mode, evidence, reason, False)
+
+    @staticmethod
+    def json_tuple(call):
+        return isinstance(call, exp.Anonymous) and call.name.lower() == "json_tuple"
+
+    def rows(self, scope):
+        if id(scope) in self.rows_seen:
+            return
+        self.rows_seen.add(id(scope))
+        query = scope.expression
+        if isinstance(query, exp.Lateral):
+            if not self.json_tuple(query.this):
+                self.value(query.this, scope, (), "opaque", None, "lateral_row_control")
+            return
+        if isinstance(query, exp.UDTF):
+            self.value(query, scope, (), "opaque", None, "table_generator_row_control")
+            return
+        for relation in self.sources(scope).values():
+            if isinstance(relation, Scope):
+                self.rows(relation)
+            elif self.target_match(relation):
+                if self.target_match(relation) == 1:
+                    self.found = True
+                else:
+                    self.note((), relation, "unqualified_source", True)
+        for branch in self.branches(scope):
+            self.rows(branch)
+        if query.args.get("distinct") or isinstance(query, (exp.Except, exp.Intersect)):
+            self.select(scope, reason="distinct_control")
+        group = query.args.get("group")
+        if group is not None and group.args.get("all"):
+            for index, projection in enumerate(query.selects):
+                value = projection.this if isinstance(projection, exp.Alias) else projection
+                if isinstance(value, exp.AggFunc):
+                    continue
+                if projection.is_star:
+                    self.select(scope, mode="gap", reason="group_all_control")
+                else:
+                    self.select(scope, index, mode="gap" if value.find(exp.AggFunc) else "read",
+                                reason="group_all_control")
+        for clause in ("where", "group", "having", "qualify", "order", "sort", "cluster",
+                       "distribute", "connect", "match", "limit", "offset"):
+            control = query.args.get(clause)
+            for item in control if isinstance(control, list) else [control] if control else []:
+                reason = clause + "_control"
+                for ordered in item.expressions if clause in {"group", "order", "sort"} else []:
+                    value = ordered.this if isinstance(ordered, exp.Ordered) else ordered
+                    if isinstance(value, exp.Literal) and value.is_int and int(value.this) > 0:
+                        self.select(scope, int(value.this) - 1, reason=reason)
+                    elif isinstance(query, exp.SetOperation):
+                        if isinstance(value, exp.Column) and not value.table:
+                            self.select(scope, _name(value.name), reason=reason)
+                        else:
+                            self.select(scope, mode="gap", reason=reason)
+                self.value(item, scope, (), "read", None, reason,
+                           alias_first=clause in {"group", "having", "qualify", "order", "sort", "cluster", "distribute"})
+        for join in query.args.get("joins") or []:
+            self.value(join.args.get("on"), scope, (), "read", None, "join_control")
+            for key in join.args.get("using") or []:
+                for relation in self.sources(scope).values():
+                    self.relation(relation, _name(key.name), (), "read", key, "join_control")
+            if str(join.args.get("method") or "").upper() == "NATURAL":
+                for relation in self.sources(scope).values():
+                    self.relation(relation, None, (), "gap", join, "unsupported_natural_join")
+
+    def extract(self, value, field, scope, path, mode, evidence, reason, alias_first=False, key_literal=False):
+        tokens = ((("key", field.this),) if isinstance(field, exp.Literal) and field.is_string else None) if key_literal else _tokens(field)
+        if tokens is not None:
+            mode = "read" if mode == "opaque" and tokens and not path else mode
+            self.value(value, scope, tokens + path, mode, evidence, reason, alias_first)
+        else:
+            self.value(value, scope, (), "gap", evidence, "dynamic_json_key", alias_first)
+            self.value(field, scope, (), "read", None, "dynamic_json_key", alias_first)
+
+    def value(self, node, scope, path, mode, evidence, reason, alias_first=False):
+        if node is None:
+            return
+        key = id(node), id(scope), path, mode, reason, alias_first
+        if key in self.values_seen:
+            return
+        self.values_seen.add(key)
+        if isinstance(node, (exp.Alias, exp.Paren)):
+            self.value(node.this, scope, path, mode, evidence, reason, alias_first)
+        elif isinstance(node, exp.Column):
+            self.col(node, scope, path, mode, evidence, reason, alias_first)
+        elif isinstance(node, (exp.JSONExtract, exp.JSONExtractScalar)):
+            self.extract(node.this, node.expression, scope, path, mode, evidence or node, reason, alias_first)
+        elif isinstance(node, exp.Exists) and id(node.this) in self.scopes:
+            self.rows(self.scopes[id(node.this)])
+        elif isinstance(node, (exp.Query, exp.Subquery)):
+            query = node.this if isinstance(node, exp.Subquery) else node
+            if id(query) in self.scopes:
+                self.select(self.scopes[id(query)], None, path, mode, evidence, reason)
+        elif isinstance(node, exp.Case):
+            # CASE preserves the value of the chosen branch; its predicates
+            # still affect which branch supplies that value.
+            self.value(node.this, scope, (), "read", evidence, reason, alias_first)
+            for branch in node.args.get("ifs") or ():
+                self.value(branch.this, scope, (), "read", evidence, reason, alias_first)
+                self.value(branch.args.get("true"), scope, path, mode, evidence, reason, alias_first)
+            self.value(node.args.get("default"), scope, path, mode, evidence, reason, alias_first)
+        elif isinstance(node, exp.Window):
+            for child in node.iter_expressions():
+                self.value(child, scope, (), mode, evidence, reason, alias_first)
+            alias = _name(node.args.get("alias").name) if node.args.get("alias") is not None else ""
+            if alias:
+                for definition in scope.expression.args.get("windows") or ():
+                    if _name(definition.this.name) == alias:
+                        self.value(definition, scope, (), mode, evidence, reason, alias_first)
+        elif isinstance(node, exp.Dot) and isinstance(node.expression, exp.Anonymous):
+            self.value(node.expression, scope, path, mode, evidence, reason, alias_first)
+        else:
+            if isinstance(node, (exp.Anonymous, exp.Bracket, exp.Dot)) or path:
+                mode = "opaque" if mode != "gap" else mode
+            for child in node.iter_expressions():
+                self.value(child, scope, (), mode, evidence, reason, alias_first)
+
+
+def collect_result_demands(statements, source, column, source_schemas=None,
+                           selected_slots=None, macros=None):
+    """Return path-specific definite reads and bounded gaps for a source carrier."""
+    walk = _Walker(source, column, source_schemas)
+    roots = []
+    bare = None
+    for statement in statements:
+        query = statement.expression if isinstance(statement, (exp.Insert, exp.Create)) else statement
+        while isinstance(query, exp.Subquery):
+            query = query.this
+        if not isinstance(query, exp.Query):
+            continue
+        root = walk.register(query)
+        if root is None:
+            walk.note((), statement, "unsupported_output_statement", True)
+            continue
+        if isinstance(statement, exp.Create):
+            table = statement.this
+            if isinstance(table, exp.Schema):
+                root.outer_columns = [c.name for c in table.expressions]
+                table = table.this
+            if isinstance(table, exp.Table):
+                walk.definitions[_table(table)] = root
+            if any(isinstance(p, exp.TemporaryProperty)
+                   for p in (statement.args.get("properties") or exp.Properties()).expressions):
+                continue
+        if isinstance(statement, (exp.Create, exp.Insert)):
+            roots.append(root)
+            bare = None
+        else:
+            bare = root
+    if bare is not None:
+        roots.append(bare)
+    if "." not in walk.target:
+        physical = {
+            _table(relation)
+            for root in roots for scope in root.traverse()
+            for relation in walk.sources(scope).values()
+            if isinstance(relation, exp.Table)
+            and _table(relation).rsplit(".", 1)[-1] == walk.target
+        }
+        walk.ambiguous_target = len(physical) > 1
+    selections = [selected_slots] if isinstance(selected_slots, (str, int)) else selected_slots
+    for root in roots:
+        if not selections:
+            walk.select(root)
+        else:
+            for slot in selections:
+                if isinstance(slot, str):
+                    slot = _name(slot)
+                    if walk.can_bind(root, slot) is False:
+                        walk.select(root, mode="gap", reason="unbound_output_slot")
+                        continue
+                if isinstance(slot, (str, int)):
+                    walk.select(root, slot)
+                else:
+                    walk.select(root, mode="gap", reason="unbound_output_slot")
+    if not walk.found:
+        walk.note((), None, "source_not_bound_in_result", True)
+    return {"reads": walk.reads, "gaps": walk.gaps, "complete": walk.found}

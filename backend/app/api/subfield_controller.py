@@ -21,6 +21,7 @@ class SourceSchema(BaseModel):
     version: str = ""
     evidence: str = ""
     select_star_order: dict | None = None
+    json_paths: dict[str, list[str]] | None = None
 
 
 class ProtectedOutput(BaseModel):
@@ -38,6 +39,12 @@ class CandidateKeys(BaseModel):
     )
 
 
+class PruningTarget(BaseModel):
+    source: str = Field(min_length=1)
+    column: str = Field(min_length=1)
+    paths: list[Annotated[str, Field(max_length=1024)]] | None = Field(default=None, max_length=5000)
+
+
 class SubfieldRequest(BaseModel):
     mode: Literal["analyze"] = "analyze"
     sql: str = Field(min_length=1, max_length=MAX_SQL_CHARS)
@@ -48,6 +55,8 @@ class SubfieldRequest(BaseModel):
     include_two_step_evidence: bool = False
     protected_outputs: list[ProtectedOutput] | None = None
     candidate_keys: list[CandidateKeys] | None = Field(default=None, max_length=25)
+    pruning_targets: list[PruningTarget] | None = Field(default=None, max_length=25)
+    udf_sql: str | None = Field(default=None, max_length=MAX_SQL_CHARS)
 
     @model_validator(mode="before")
     @classmethod
@@ -105,7 +114,8 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
 
     from app.services.subfield import SourceSchemaConflict, analyze_subfields
 
-    schemas = {relation: schema.model_dump(exclude={"select_star_order"} if schema.select_star_order is None else None)
+    schemas = {relation: schema.model_dump(exclude={"json_paths", "select_star_order"}
+                                           if schema.select_star_order is None else {"json_paths"})
                for relation, schema in (request.source_schemas or {}).items()}
     reviewing = request.protected_outputs is not None or request.candidate_keys is not None
     scope_enabled = (request.dialect == "spark" and http_request is not None
@@ -243,4 +253,13 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
         task_id = getattr(http_request.state, "subfield_render_task_id", None) if http_request is not None else None
         result = {**result, "template_render_receipt": template_render_receipt(
             request.template_render_context, request.sql, request.dialect, result, trusted_task_id=task_id)}
+    if request.pruning_targets is not None:
+        from app.services.subfield_pruning import assess_pruning
+
+        result = {**result, "pruning": assess_pruning(
+            request.sql, request.dialect, [target.model_dump() for target in request.pruning_targets],
+            schemas, {name: schema.json_paths for name, schema in (request.source_schemas or {}).items()
+                      if schema.json_paths is not None}, result.get("uses") or [],
+            udf_sql=request.udf_sql,
+        )}
     return result
