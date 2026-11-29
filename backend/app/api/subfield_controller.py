@@ -44,6 +44,7 @@ class SubfieldRequest(BaseModel):
     dialect: Literal["hive", "spark"] = "spark"
     source_schemas: dict[str, SourceSchema] | None = None
     template_render_context: SkipValidation[dict | None] = None
+    function_binding_receipt_id: SkipValidation[str | None] = None
     include_two_step_evidence: bool = False
     protected_outputs: list[ProtectedOutput] | None = None
     candidate_keys: list[CandidateKeys] | None = Field(default=None, max_length=25)
@@ -113,15 +114,20 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
         http_request.app.state, "etl_write_scope_explicitly_enabled", True) is True
     scope_request = request.protected_outputs is None and not request.include_two_step_evidence
     automatic_scope = scope_enabled and scope_request and _has_insert_token(request.sql)
+    function_capture = None
+    if request.function_binding_receipt_id is not None and not automatic_scope:
+        from app.services.subfield_function_observation import begin
+
+        function_capture = begin(http_request, request)
     joint_review = _joint_review_request(request, http_request)
     # Selected evidence belongs to this review's actual resolver run. Never
     # use or populate its ordinary analysis key with a review snapshot.
     lexical_protection = bool(request.protected_outputs) and any("select_star_order" in s for s in schemas.values())
     # A legacy selector addresses lexical slots. Never reuse a warmed
     # unselected response whose root slots may have an expanded layout.
-    key = None if joint_review or lexical_protection else fact_key(
+    key = None if joint_review or lexical_protection or function_capture is not None else fact_key(
         http_request, request.sql, request.dialect, schemas, analyze_subfields, etl=automatic_scope)
-    result = None if joint_review else read_facts(key, etl=automatic_scope)
+    result = None if joint_review or function_capture is not None else read_facts(key, etl=automatic_scope)
     # A03 snapshots carry analysis output only. Keep the write block aside
     # so both cold and warm responses attach it after the current review.
     write_block = result.pop("etl_write_scope", None) if automatic_scope and result is not None else None
@@ -146,6 +152,17 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
 
                 local_reads = SelectedRootReads(request.protected_outputs)
                 hooks = {"observe_bound_query": local_reads.observe}
+            if function_capture is not None:
+                previous = hooks.get("observe_bound_query")
+
+                def observe(analysis, event):
+                    if previous is not None:
+                        previous(analysis, event)
+                    function_capture.observe(analysis, event)
+
+                hooks["observe_bound_query"] = observe
+                if function_capture.is_concat:
+                    hooks["observe_concat_literal_site"] = function_capture.observe_concat
             if lexical_protection:
                 hooks["allow_root_ordered_star"] = False
             result = analyze_subfields(request.sql, request.dialect, schemas, **hooks)
@@ -159,7 +176,7 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
                 # Publish the same-run facts and scoped writes atomically.
                 # Request-specific review must never enter this snapshot.
                 propose_facts(http_request, key, {**result, "etl_write_scope": write_block}, etl=True)
-        elif not reviewing:
+        elif not reviewing and function_capture is None:
             propose_facts(http_request, key, result)
     if reviewing:
         from app.services.subfield_review import build_review
@@ -213,6 +230,11 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
                           "position": observation["control_tags"][0],
                           "message": "Import the already-rendered SQL to analyze its active branch.",
                       }]}
+    if function_capture is not None:
+        function_block = function_capture.result(result)
+        if function_block is not None:
+            name = "builtin_concat_path_evidence" if function_capture.is_concat else "udf_output_path_evidence"
+            result = {**result, name: function_block}
     if request.template_render_context is not None:
         from app.api.template_render_receipt import template_render_receipt
 

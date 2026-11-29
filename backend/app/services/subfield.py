@@ -17,6 +17,21 @@ from app.services.subfield_parser import neutral_spark_prefix_ordinal, parse_one
 
 
 @dataclass(frozen=True)
+class ConcatLiteralArgument:
+    value: str
+    span: tuple[int, int]
+
+
+@dataclass(frozen=True)
+class ConcatLiteralSite:
+    """Syntactic nomination only; a live engine binder must prove the invocation."""
+    statement: int
+    concat_span: tuple[int, int]
+    extractor_span: tuple[int, int]
+    arguments: tuple[ConcatLiteralArgument, ...]
+
+
+@dataclass(frozen=True)
 class Origin:
     source: str
     column: str
@@ -345,7 +360,9 @@ class Analysis:
         self.allow_fixed_map_evidence = False
         self.fixed_map_overridden = False
         self.allow_multi_coalesce = False
-        self.allow_literal_concat_path = False
+        self.on_concat_literal_site = None
+        self.allow_concat_literal_site = False
+        self.concat_literal_sites = set()
         self.source_string_tokens = None
         self.call_closers = None
         self.opaque_call_arguments = []
@@ -471,29 +488,38 @@ class Analysis:
         return ("start" in meta and "end" in meta and not isinstance(node.parent, exp.Dot)
                 and self.sql[meta["start"]:meta["end"] + 1].lower() == name)
 
-    def json_extraction_tokens(self, path):
-        literal_tokens = path_tokens(path)
-        if literal_tokens is not None:
-            return literal_tokens
-        if (not self.allow_literal_concat_path or type(path) is not exp.Concat
+    def observe_concat_literal_site(self, extractor, path):
+        if (not self.allow_concat_literal_site or self.macro_context is not None
+                or type(path) is not exp.Concat or extractor.expression is not path
                 or not self.is_unqualified_builtin(path, "concat")
                 or not only_projection_args(path, {"expressions", "safe", "coalesce"})
                 or path.args.get("safe") is not True or path.args.get("coalesce") is not False
                 or len(path.expressions) < 2):
-            return None
-        fragments = []
+            return
+        args = []
         for arg in path.expressions:
-            if type(arg) is not exp.Literal or not arg.is_string:
-                return None
-            start, end = arg.meta.get("start"), arg.meta.get("end")
-            if (type(start) is not int or type(end) is not int
-                    or not 0 <= start <= end < len(self.sql)
-                    or self.sql[start:end + 1] != "'" + arg.this + "'"):
-                return None
-            fragments.append(arg.this)
-        # Only a simple single object key, with no escaping or coercion.
-        match = re.fullmatch(r"\$\.([A-Za-z_][A-Za-z0-9_]*)", "".join(fragments))
-        return (("key", match[1]),) if match else None
+            if (type(arg) is not exp.Literal or not arg.is_string
+                    or any(c in arg.this for c in "'\\\r\n")):
+                return
+            pos = self.map_key_position(arg)
+            if pos is None:
+                return
+            start, end = pos["start"], pos["end"]
+            if self.sql[start:end] != "'" + arg.this + "'" or (args and args[-1].span[1] > start):
+                return
+            args.append(ConcatLiteralArgument(arg.this, (start, end)))
+        closer = self.call_closer(path.meta["end"] + 1)
+        outer_closer = self.call_closer(extractor.meta["end"] + 1)
+        if closer is None or outer_closer is None:
+            return
+        start, end = path.meta["start"], closer.end + 1
+        outer_start, outer_end = extractor.meta["start"], outer_closer.end + 1
+        if not (0 <= outer_start < start < args[0].span[0] <= args[-1].span[1] < end < outer_end <= len(self.sql)):
+            return
+        site = ConcatLiteralSite(self.statement, (start, end), (outer_start, outer_end), tuple(args))
+        if site not in self.concat_literal_sites:
+            self.concat_literal_sites.add(site)
+            self.on_concat_literal_site(site)
 
     def located_evidence(self, node):
         evidence = self.evidence(node)
@@ -959,8 +985,12 @@ class Analysis:
                     and type(path_expression) is exp.Column and not path_expression.table
                     and path_expression.name.lower() == self.macro_context[0].path_parameter):
                 path_expression = Dialect.get_or_raise(self.dialect).to_json_path(self.macro_path_argument)
-            tokens = self.json_extraction_tokens(path_expression)
+            # An AST CONCAT (even literal-only) does not identify the actually
+            # resolved Spark builtin. Do not treat it as an ordinary path.
+            tokens = path_tokens(path_expression)
             builtin = self.is_unqualified_builtin(node, "get_json_object")
+            if record and builtin and tokens is None and body.exact is not None:
+                self.observe_concat_literal_site(node, path_expression)
             candidate = None
             if (tokens is None and builtin and self.dialect == "spark" and body.exact is not None
                     and isinstance(node.expression, exp.Concat)
@@ -1673,7 +1703,7 @@ class Analysis:
         if type(node) in {exp.JSONExtractScalar, exp.JSONExtract}:
             if not self.is_unqualified_builtin(node, "get_json_object"):
                 return None
-            tokens = self.json_extraction_tokens(node.expression)
+            tokens = path_tokens(node.expression)
             if tokens is None:
                 return None
             kind = "EXTRACT"
@@ -2095,10 +2125,11 @@ class Analysis:
                 declaration is None and isinstance(only_statement, exp.Query)
                 and not any(w.args.get("udfs") for w in only_statement.find_all(exp.With))
             )
-            # A single fully parsed Spark statement cannot register a preceding
-            # CONCAT override. Do not apply the rule to recovered SQL or scripts.
-            self.allow_literal_concat_path = (
-                self.dialect == "spark" and declaration is None
+            # The single statement shape is only a prerequisite to correlate
+            # original locations, never proof of the current registry state.
+            self.allow_concat_literal_site = (
+                self.on_concat_literal_site is not None
+                and self.dialect == "spark" and declaration is None
                 and isinstance(only_statement, (exp.Query, exp.Create, exp.Insert))
                 and not any(w.args.get("udfs") for w in only_statement.find_all(exp.With))
             )
@@ -2447,7 +2478,8 @@ class Analysis:
 
 
 def analyze_subfields(sql: str, dialect: str = "spark", source_schemas: Mapping | None = None, *,
-                      observe_bound_query=None, observe_statement=None, allow_root_ordered_star=True) -> dict:
+                      observe_bound_query=None, observe_statement=None, allow_root_ordered_star=True,
+                      observe_concat_literal_site=None) -> dict:
     """Return SQL-level facts; complete caller declarations can rule out source columns."""
     if dialect not in {"spark", "hive"}:
         raise ValueError("dialect must be 'spark' or 'hive'")
@@ -2456,4 +2488,5 @@ def analyze_subfields(sql: str, dialect: str = "spark", source_schemas: Mapping 
         analysis.on_query = lambda event: observe_bound_query(analysis, event)
     if observe_statement is not None:
         analysis.on_statement = lambda *args: observe_statement(analysis, *args)
+    analysis.on_concat_literal_site = observe_concat_literal_site
     return analysis.run()
