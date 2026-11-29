@@ -134,6 +134,9 @@ def _operational_setting(setting: re.Match, dialect: str) -> bool:
     key = setting[1].casefold()
     raw_value = setting.group().partition("=")[2].strip()
     value = raw_value.casefold()
+    if setting[1] == "spark.sql.adaptive.coalescePartitions.enabled":
+        # Spark AQE only coalesces existing post-shuffle partitions.
+        return dialect == "spark" and raw_value == "true"
     if key == "hive.strict.checks.large.query":
         # Hive 2.x admission check, not an input/read setting (HIVE-18552).
         # Admit only the exact property and literal false in Hive SQL.
