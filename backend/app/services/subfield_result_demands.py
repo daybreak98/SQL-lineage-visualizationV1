@@ -218,7 +218,7 @@ def _result_query(statement):
 class _Walker:
     def __init__(self, source, column, schemas):
         self.target, self.column = _name(source), _name(column)
-        self.schemas = {}
+        self.schemas, self.schema_spellings = {}, {}
         for table, spec in (schemas or {}).items():
             columns = spec.get("columns") if isinstance(spec, Mapping) else spec
             if not isinstance(columns, (Mapping, list, tuple, set)):
@@ -226,8 +226,9 @@ class _Walker:
             complete = (isinstance(spec, Mapping) and spec.get("complete") is True
                         and all(isinstance(spec.get(k), str) and spec[k].strip()
                                 for k in ("version", "evidence")))
-            names = {_name(c.get("name") if isinstance(c, Mapping) else c) for c in columns}
-            self.schemas[_name(table)] = (names, complete)
+            spellings = [c.get("name") if isinstance(c, Mapping) else c for c in columns]
+            self.schemas[_name(table)] = ({_name(c) for c in spellings}, complete)
+            self.schema_spellings[_name(table)] = {c for c in spellings if isinstance(c, str)}
         self.ambiguous_target = False
         self.reads, self.gaps = [], []
         self.scopes, self.definitions, self.links = {}, {}, {}
@@ -657,6 +658,51 @@ class _Walker:
         self.relation(source, name, path, mode, read, "inner_explode_row_control")
         return True
 
+    def _sort_input_has_exact_name(self, relation, name):
+        if isinstance(relation, exp.Table):
+            return (DYNAMIC_NAMESPACE not in relation.meta
+                    and name in self.schema_spellings.get(_table(relation), ()))
+        # Here the relation is an input to the sorting scope, so its
+        # exported aliases (as seen by its consumer) are the visible names.
+        return name in (relation.outer_columns or [
+            p.alias_or_name for p in relation.expression.selects if not p.is_star
+        ])
+
+    def _spark_order_all(self, scope, ref, mode):
+        query, name = scope.expression, ref.name
+        folded = _name(name)
+        reason = "order_control"
+        # The sort lives inside this query. A column alias applied to the
+        # whole subquery is visible to its caller, not to this ORDER BY.
+        outputs = [(i, p.alias_or_name) for i, p in enumerate(query.selects)
+                   if not p.is_star and _name(p.alias_or_name) == folded]
+        exact_output = any(spelling == name for _, spelling in outputs)
+        for index, _ in outputs:
+            self.select(scope, index, mode=mode if exact_output and len(outputs) == 1 else "gap",
+                        evidence=ref, reason=reason)
+        if exact_output:
+            return
+
+        # Spark can fetch a missing ORDER BY attribute from a regular
+        # SELECT's inputs. For grouping/distinct it is not necessarily a
+        # usable sort key, so such a candidate does not disprove expansion.
+        inputs = [src for src in self.sources(scope).values() if self.can_bind(src, folded) is not False]
+        simple_select = (isinstance(query, exp.Select) and not query.args.get("group")
+                         and not query.args.get("distinct")
+                         and not any(p.find(exp.AggFunc) for p in query.selects))
+        exact_input = simple_select and any(self._sort_input_has_exact_name(src, name) for src in inputs)
+        for src in inputs:
+            chosen = exact_input and not outputs and len(inputs) == 1
+            self.relation(src, folded, (), mode if chosen else "gap", ref, reason)
+        if exact_input:
+            return
+
+        # Both name-binding and expansion are feasible with incomplete
+        # metadata or a case-only match in a session of unknown case mode.
+        unknown_output = isinstance(query, exp.SetOperation) and any(p.is_star for p in query.selects)
+        self.select(scope, mode="gap" if outputs or inputs or unknown_output else mode,
+                    evidence=ref, reason=reason)
+
     def rows(self, scope, mode="read"):
         if self._active_opaque_input is not None:
             # Filters, joins, and deduplication can determine which rows
@@ -717,6 +763,10 @@ class _Walker:
                         for term in remaining:
                             self.value(term, scope, (), mode, None, reason)
                         continue
+                if (clause == "order" and len(item.expressions) == 1
+                        and item.expressions[0].meta.get("pruning_spark_order_all")):
+                    self._spark_order_all(scope, item.expressions[0].this, mode)
+                    continue
                 for ordered in item.expressions if clause in {"group", "order", "sort"} else []:
                     value = ordered.this if isinstance(ordered, exp.Ordered) else ordered
                     if isinstance(value, exp.Literal) and value.is_int and int(value.this) > 0:

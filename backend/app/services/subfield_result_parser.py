@@ -49,6 +49,23 @@ class _SparkPruningParser(SparkParser):
         "GET_JSON_OBJECT": _pruning_json_extract,
     }
 
+    def _parse_ordered(self, parse_method=None):
+        original = None
+
+        def parse():
+            nonlocal original
+            original = (parse_method or self._parse_disjunction)()
+            return original
+
+        ordered = super()._parse_ordered(parse)
+        if ordered is not None and isinstance(ordered.this, exp.Var) and ordered.this.name == "ALL":
+            # SQLGlot canonicalizes even e.ALL, quoted names and string
+            # literals to a bare Var. Spark resolves the original first.
+            ordered.set("this", original)
+            if isinstance(original, exp.Column) and len(original.parts) == 1:
+                ordered.meta["pruning_spark_order_all"] = True
+        return ordered
+
     def _is_fixed_struct_key(self, key):
         pos = key.meta.get("start")
         return (isinstance(key, exp.Literal) and key.is_string and pos is not None
