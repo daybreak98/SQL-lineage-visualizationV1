@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Request
 from sqlglot import Dialect
 from sqlglot.tokens import TokenType
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, SkipValidation, model_validator
 
 from app.middleware.local_delivery import MAX_SQL_CHARS
 from app.api.subfield_fact_cache import FactCacheRoute, fact_key, read_facts, propose_facts
@@ -43,6 +43,7 @@ class SubfieldRequest(BaseModel):
     sql: str = Field(min_length=1, max_length=MAX_SQL_CHARS)
     dialect: Literal["hive", "spark"] = "spark"
     source_schemas: dict[str, SourceSchema] | None = None
+    template_render_context: SkipValidation[dict | None] = None
     include_two_step_evidence: bool = False
     protected_outputs: list[ProtectedOutput] | None = None
     candidate_keys: list[CandidateKeys] | None = Field(default=None, max_length=25)
@@ -199,4 +200,25 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
         write_block = write_scope.result(result["coverage"]["parsed"] and not result["coverage"]["partial"])
     if write_block is not None:
         result = {**result, "etl_write_scope": write_block}
+    # Response-only diagnostics/coordinates: never alter cached SQL facts,
+    # review, rendered input, or the shared script/parser pipeline.
+    if request.dialect == "spark" and "{%" in request.sql:
+        from app.services.template_control_scan import observe_unrendered_template
+
+        observation = observe_unrendered_template(request.sql, request.dialect)
+        if observation is not None:
+            result = {**result, "template_control_observation": observation,
+                      "unknowns": [*result["unknowns"], {
+                          "code": "TEMPLATE_RENDER_REQUIRED", "statement": None,
+                          "position": observation["control_tags"][0],
+                          "message": "Import the already-rendered SQL to analyze its active branch.",
+                      }]}
+    if request.template_render_context is not None:
+        from app.api.template_render_receipt import template_render_receipt
+
+        # Only authenticated server middleware may assign this state. An
+        # arbitrary task header, request field or receipt ID grants nothing.
+        task_id = getattr(http_request.state, "subfield_render_task_id", None) if http_request is not None else None
+        result = {**result, "template_render_receipt": template_render_receipt(
+            request.template_render_context, request.sql, request.dialect, result, trusted_task_id=task_id)}
     return result

@@ -28,6 +28,8 @@ import { UnionOutputEvidence } from './UnionOutputEvidence';
 import { isJoinVisibilityUnverified, isUnverifiedUnionDerivation, physicalReadView } from './unverifiedUnion';
 import './workbench.css';
 
+const requiresTemplateRender = (result: Result | null) =>
+  result?.unknowns?.some(row => row?.code === 'TEMPLATE_RENDER_REQUIRED') === true;
 const Editor = lazy(() => import('./SubfieldEditor'));
 type Dialect = 'hive' | 'spark';
 type Request = Parameters<typeof analyzeSubfieldSql>[0];
@@ -180,8 +182,14 @@ function Evidence({ rows, index, ...options }: EvidenceOptions & { rows: RecordR
 
 export default function SubfieldWorkbench() {
   const fileInput = useRef<HTMLInputElement>(null);
+  const renderedPicker = useRef(false);
+  const [renderedDraft, setRenderedDraft] = useState(false);
+  function openSqlFile(rendered: boolean) {
+    renderedPicker.current = rendered;
+    fileInput.current?.click();
+  }
   const fileSelection = useRef(0);
-  const [pendingSqlFile, setPendingSqlFile] = useState<{ name: string; text: string } | null>(null);
+  const [pendingSqlFile, setPendingSqlFile] = useState<{ name: string; text: string; rendered: boolean } | null>(null);
   const [sqlFileStatus, setSqlFileStatus] = useState('');
   const [longSqlFile, setLongSqlFile] = useState<LocalSqlFile | null>(null);
   const [sql, setSql] = useState(''), [dialect, setDialect] = useState<Dialect>('spark');
@@ -215,7 +223,8 @@ export default function SubfieldWorkbench() {
   const [downloading, setDownloading] = useState(false);
   const writing = useRef<number | null>(null);
   const inspectorEvidence = useRef<HTMLDivElement>(null);
-  const physical = useMemo(() => result ? physicalReadView(result) : null, [result]);
+  const templateRequired = requiresTemplateRender(result);
+  const physical = useMemo(() => result && !templateRequired ? physicalReadView(result) : null, [result, templateRequired]);
   const joinDiagnostics = result?.uses.filter(isJoinVisibilityUnverified) ?? [];
   const unionDiagnostics = result?.uses.filter(isUnverifiedUnionDerivation) ?? [];
   const paths = useMemo(() => pathTree(physical), [physical]);
@@ -308,6 +317,7 @@ export default function SubfieldWorkbench() {
       setPositionIndex(createSQLPositionIndex(input));
       setAnalysisSnapshot(captured);
       setSubmitted(input); setResult(response); setEditorOpen(false);
+      if (requiresTemplateRender(response)) return;
       setProtectedSlots(rootOutputs(response.mappings).map((_, index) => index));
       const branches = jsonBranches(pathTree(physicalReadView(response)));
       const first = branches.find(item => item.uses.length > 0) ?? branches[0];
@@ -319,14 +329,15 @@ export default function SubfieldWorkbench() {
     finally { pending.current = false; setBusy(false); }
   }
   function replaceSqlDraft(value: string) {
-    reset(); setExample(null); setSql(value);
+    reset(); setExample(null); setRenderedDraft(false); setSql(value);
   }
-  function loadSqlFile(file: { name: string; text: string }) {
+  function loadSqlFile(file: { name: string; text: string; rendered: boolean }) {
     replaceSqlDraft(file.text);
+    setRenderedDraft(file.rendered);
     setEditorOpen(true);
     setSqlFileStatus(`已打开「${file.name}」。确认内容后点「分析 SQL」。`);
   }
-  async function chooseSqlFile(file: File) {
+  async function chooseSqlFile(file: File, rendered: boolean) {
     clearSqlFileSelection();
     const selection = fileSelection.current;
     setSqlFileStatus(`正在读取「${file.name}」…`);
@@ -338,9 +349,9 @@ export default function SubfieldWorkbench() {
         setLongSqlFile(local);
       } else if (sql.length > 0) {
         setSqlFileStatus('');
-        setPendingSqlFile(local);
+        setPendingSqlFile({ ...local, rendered });
       } else {
-        loadSqlFile(local);
+        loadSqlFile({ ...local, rendered });
       }
     } catch (error) {
       if (selection === fileSelection.current) setSqlFileStatus(error instanceof Error ? error.message : '无法读取所选 SQL 文件。');
@@ -348,7 +359,7 @@ export default function SubfieldWorkbench() {
   }
   function loadExample(example: Example, run = false) {
     const mode = example.dialect === 'hive' ? 'hive' : 'spark';
-    reset(); setSql(example.sql); setDialect(mode); setSchemas(''); setExample(example);
+    reset(); setRenderedDraft(false); setSql(example.sql); setDialect(mode); setSchemas(''); setExample(example);
     if (run) void analyze(example.sql, mode, '', example);
   }
   function invalidateReview() {
@@ -501,7 +512,7 @@ export default function SubfieldWorkbench() {
     <Editor sql={sql} dialect={dialect} busy={busy} locate={location} positionIndex={positionIndex} run={() => void analyze()}
       setSql={value => { if (value !== sql) replaceSqlDraft(value); }} />
   </Suspense></div>;
-  const status = result?.coverage?.partial ? '部分恢复' : result?.coverage?.parsed === false ? '解析失败'
+  const status = templateRequired ? '需提供已渲染 SQL' : result?.coverage?.partial ? '部分恢复' : result?.coverage?.parsed === false ? '解析失败'
     : result?.coverage?.parsed === true ? '完整解析' : '解析状态未提供';
   const reasons = result ? knownAnalysisReasons(result) : [];
   const unknownCount = result?.unknowns?.length;
@@ -518,13 +529,15 @@ export default function SubfieldWorkbench() {
           <div className="actions analysis-primary">
             <button className="btn-primary" type="submit" disabled={busy}>分析 SQL</button>
             <button className="btn" type="button" aria-expanded={editorOpen} onClick={() => setEditorOpen(open => !open)}>编辑 SQL 原文</button>
-            <button className="btn" type="button" disabled={busy} onClick={() => fileInput.current?.click()}>打开 SQL 文件</button>
+            <button className="btn" type="button" disabled={busy} onClick={() => openSqlFile(false)}>打开 SQL 文件</button>
             <small className="muted">本机文件预览上限 {sqlPreviewLimitLabel}</small>
             <input hidden ref={fileInput} type="file" aria-label="选择 SQL 文件" accept=".sql" disabled={busy}
               onChange={event => {
                 const file = event.currentTarget.files?.[0];
                 event.currentTarget.value = '';
-                if (file) void chooseSqlFile(file);
+                const rendered = renderedPicker.current;
+                renderedPicker.current = false;
+                if (file) void chooseSqlFile(file, rendered);
               }} />
             <button className="btn" type="button" disabled={busy} onClick={() => loadExample(examples[0], true)}>试用示例</button>
             <label className="analysis-field">方言 <select className="select" value={dialect} disabled={busy} onChange={event => { reset(); setDialect(event.target.value as Dialect); }}>
@@ -557,8 +570,16 @@ export default function SubfieldWorkbench() {
       </form>
       {analysisSnapshot && positionIndex && sql === submitted &&
         <EtlWriteScope receipt={analysisSnapshot.rawResponse} index={positionIndex} locate={locateEvidence} />}
-      {result && <section className="j-task-summary" aria-labelledby="j-task-heading" aria-busy={busy}>
+      {templateRequired && <section className="j-task-summary" aria-labelledby="j-template-required">
+        <h2 id="j-template-required" className="j-task-heading">需提供已渲染 SQL</h2>
+        <p className="j-scope">模板条件尚未求值。打开生成的 SQL 文件后，再点「分析 SQL」。</p>
+        <div className="actions">
+          <button type="button" className="btn-primary" disabled={busy} onClick={() => openSqlFile(true)}>打开已渲染 SQL</button>
+        </div>
+      </section>}
+      {result && !templateRequired && <section className="j-task-summary" aria-labelledby="j-task-heading" aria-busy={busy}>
         <h2 id="j-task-heading" className="j-task-heading">本次核查结论</h2>
+        {renderedDraft && <p className="j-scope">定位使用当前导入的渲染 SQL；未核验与原模板的对应关系。</p>}
         <p role="status">{analysisStatusText(result, task.observed.length > 0)}</p>
         {pathProof && <p role="status">所选输出：{pathProof}</p>}
         {unionDiagnostics.length > 0 && <p className="j-scope">集合类型转换未核验：{unionDiagnostics.length} 条路径诊断不计为物理读取。</p>}
@@ -720,7 +741,7 @@ export default function SubfieldWorkbench() {
               </div>}
               <ReactGraph key={surface + (selected?.id ?? '')} graph={surface === 'json' ? focusedGraph : fullGraph}
                 emptyMessage={busy ? '正在分析 SQL…' : !result ? '分析 SQL 后查看血缘。'
-                  : paths.length ? '选择路径后查看下游链路。' : '本次分析没有已绑定的源路径。'} onPick={onPick} />
+                  : templateRequired ? '请先打开已渲染 SQL。' : paths.length ? '选择路径后查看下游链路。' : '本次分析没有已绑定的源路径。'} onPick={onPick} />
             </div>
           </div>
           <p className="canvas-bottom">滚动查看全图 · 虚线表示未决 · 点节点或连线查看证据</p>

@@ -1,0 +1,459 @@
+{
+  "template": {
+    "sql": "{% if expedited %}\nSELECT get_json_object(t.doc,'$.primary') AS v FROM synth.templates t\n{% else %}\nSELECT get_json_object(t.doc,'$.fallback') AS v FROM synth.templates t\n{% endif %}",
+    "response": {
+      "uses": [],
+      "mappings": [],
+      "unknowns": [
+        {
+          "code": "PARSE_ERROR",
+          "statement": 1,
+          "position": {
+            "start": 0,
+            "end": 182,
+            "line": 1
+          },
+          "message": "Invalid expression / Unexpected token"
+        },
+        {
+          "code": "TEMPLATE_RENDER_REQUIRED",
+          "statement": null,
+          "position": {
+            "start": 0,
+            "end": 2,
+            "line": 1,
+            "column_end": 2
+          },
+          "message": "Supply the separately rendered SQL; template control was not evaluated."
+        }
+      ],
+      "generators": [],
+      "opaque_call_arguments": [],
+      "windows": [],
+      "row_selections": [],
+      "coverage": {
+        "parsed": false,
+        "partial": false,
+        "recovered": 0,
+        "complete": false,
+        "analysis_status": "ANALYSIS_INCOMPLETE",
+        "locally_reviewable_projection_only": false,
+        "fragment_supported": false,
+        "source_boundary": "SQL_NAMED_RELATIONS",
+        "catalog_verified": false,
+        "engine_semantics_verified": false,
+        "source_schema_binding": {
+          "basis": "CALLER_DECLARATION",
+          "applied": {},
+          "ignored": {},
+          "not_applied": []
+        },
+        "dialect": "spark",
+        "sqlglot": "30.31.0",
+        "sql_sha256": "f9ef276b69808edcb3db44b8a6e2b2d5501ef1bbb75cf18530d42f90838e6611"
+      },
+      "template_control_observation": {
+        "version": 1,
+        "status": "RENDER_REQUIRED",
+        "condition_evaluated": false,
+        "scope": "LEXICAL_ONLY",
+        "binding_verified": false,
+        "pruning_authorized": false,
+        "control_tags": [
+          {
+            "start": 0,
+            "end": 2,
+            "line": 1,
+            "column_end": 2
+          },
+          {
+            "start": 89,
+            "end": 91,
+            "line": 3,
+            "column_end": 2
+          },
+          {
+            "start": 171,
+            "end": 173,
+            "line": 5,
+            "column_end": 2
+          }
+        ],
+        "branches": [
+          {
+            "branch": "IF",
+            "start": 18,
+            "end": 89,
+            "lexical_reads": [
+              {
+                "path": "$.primary",
+                "qualifier_token": "t",
+                "column_token": "doc",
+                "position": {
+                  "start": 26,
+                  "end": 41,
+                  "line": 2,
+                  "column_end": 22
+                },
+                "json_path_position": {
+                  "start": 48,
+                  "end": 59,
+                  "line": 2,
+                  "column_end": 40
+                }
+              }
+            ],
+            "read_limit_reached": false
+          },
+          {
+            "branch": "ELSE",
+            "start": 99,
+            "end": 171,
+            "lexical_reads": [
+              {
+                "path": "$.fallback",
+                "qualifier_token": "t",
+                "column_token": "doc",
+                "position": {
+                  "start": 107,
+                  "end": 122,
+                  "line": 4,
+                  "column_end": 22
+                },
+                "json_path_position": {
+                  "start": 129,
+                  "end": 141,
+                  "line": 4,
+                  "column_end": 41
+                }
+              }
+            ],
+            "read_limit_reached": false
+          }
+        ]
+      }
+    }
+  },
+  "rendered": {
+    "sql": "SELECT get_json_object(t.doc,'$.primary') AS v FROM synth.templates t",
+    "response": {
+      "uses": [
+        {
+          "source": "synth.templates",
+          "column": "doc",
+          "path": "$.primary",
+          "path_tokens": [
+            {
+              "kind": "key",
+              "value": "primary"
+            }
+          ],
+          "role": "VALUE",
+          "clause": "SELECT",
+          "kind": "EXTRACT",
+          "statement": 1,
+          "position": {
+            "start": 7,
+            "end": 22,
+            "line": 1,
+            "column_end": 22
+          },
+          "expression": "GET_JSON_OBJECT(t.doc, '$.primary')",
+          "named_source_binding": {
+            "kind": "SQL_NAMED_RELATION_COLUMN",
+            "scope": "1:1",
+            "column_position": {
+              "start": 25,
+              "end": 28,
+              "line": 1,
+              "column_end": 28
+            },
+            "qualifier_position": {
+              "start": 23,
+              "end": 24,
+              "line": 1,
+              "column_end": 24
+            },
+            "relation_instance": {
+              "statement": 1,
+              "declaration_scope": "1:1",
+              "name": "t",
+              "declaration_position": {
+                "start": 68,
+                "end": 69,
+                "line": 1,
+                "column_end": 69
+              },
+              "table_part_positions": [
+                {
+                  "start": 52,
+                  "end": 57,
+                  "line": 1,
+                  "column_end": 57
+                },
+                {
+                  "start": 58,
+                  "end": 67,
+                  "line": 1,
+                  "column_end": 67
+                }
+              ]
+            }
+          },
+          "json_path_position": {
+            "start": 29,
+            "end": 40,
+            "line": 1,
+            "column_end": 40
+          }
+        }
+      ],
+      "mappings": [
+        {
+          "scope": "1:1",
+          "root": true,
+          "target": null,
+          "slot": 1,
+          "output": "v",
+          "kind": "EXTRACT",
+          "generator_ports": [],
+          "inputs": [
+            {
+              "source": "synth.templates",
+              "column": "doc",
+              "path": "$.primary",
+              "path_tokens": [
+                {
+                  "kind": "key",
+                  "value": "primary"
+                }
+              ]
+            }
+          ],
+          "statement": 1,
+          "position": {
+            "start": 45,
+            "end": 46,
+            "line": 1,
+            "column_end": 46
+          },
+          "expression": "GET_JSON_OBJECT(t.doc, '$.primary') AS v",
+          "direct_extract_read": {
+            "port": {
+              "statement": 1,
+              "scope": "1:1",
+              "slot": 1
+            },
+            "projection_count": 1,
+            "source": "synth.templates",
+            "column": "doc",
+            "path_tokens": [
+              {
+                "kind": "key",
+                "value": "primary"
+              }
+            ],
+            "binding": "SQL_NAMED_RELATION_COLUMN",
+            "position": {
+              "start": 7,
+              "end": 22,
+              "line": 1,
+              "column_end": 22
+            },
+            "column_position": {
+              "start": 25,
+              "end": 28,
+              "line": 1,
+              "column_end": 28
+            }
+          }
+        }
+      ],
+      "unknowns": [],
+      "generators": [],
+      "opaque_call_arguments": [],
+      "windows": [],
+      "row_selections": [],
+      "coverage": {
+        "parsed": true,
+        "partial": false,
+        "recovered": 0,
+        "complete": false,
+        "analysis_status": "JSON_USE_OBSERVED",
+        "projection_slot_counts": {
+          "1:1": 1
+        },
+        "locally_reviewable_projection_only": true,
+        "fragment_supported": true,
+        "source_boundary": "SQL_NAMED_RELATIONS",
+        "catalog_verified": false,
+        "engine_semantics_verified": false,
+        "source_schema_binding": {
+          "basis": "CALLER_DECLARATION",
+          "applied": {},
+          "ignored": {},
+          "not_applied": []
+        },
+        "dialect": "spark",
+        "sqlglot": "30.31.0",
+        "sql_sha256": "cd9b6301dd5f7af44eecb164ee155f7b9e3642d148b9135a59c5f76c23d6cc3c"
+      },
+      "standard_slot_chain_evidence": {
+        "version": "standard-slot-chain:1",
+        "rules": "spark:anchored-slot-chain:1",
+        "snapshot": {
+          "sql_sha256": "cd9b6301dd5f7af44eecb164ee155f7b9e3642d148b9135a59c5f76c23d6cc3c",
+          "dialect": "spark",
+          "sqlglot": "30.31.0",
+          "schema_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        },
+        "witnesses": [
+          {
+            "binding": {
+              "kind": "SQL_NAMED_RELATION_COLUMN",
+              "scope": "1:1",
+              "column_position": {
+                "start": 25,
+                "end": 28,
+                "line": 1,
+                "column_end": 28
+              },
+              "qualifier_position": {
+                "start": 23,
+                "end": 24,
+                "line": 1,
+                "column_end": 24
+              },
+              "relation_instance": {
+                "statement": 1,
+                "declaration_scope": "1:1",
+                "name": "t",
+                "declaration_position": {
+                  "start": 68,
+                  "end": 69,
+                  "line": 1,
+                  "column_end": 69
+                },
+                "table_part_positions": [
+                  {
+                    "start": 52,
+                    "end": 57,
+                    "line": 1,
+                    "column_end": 57
+                  },
+                  {
+                    "start": 58,
+                    "end": 67,
+                    "line": 1,
+                    "column_end": 67
+                  }
+                ]
+              }
+            },
+            "consumer": {
+              "kind": "SELECT_VALUE",
+              "port": {
+                "statement": 1,
+                "scope": "1:1",
+                "slot": 1
+              }
+            },
+            "use_index": 0
+          }
+        ],
+        "rowset_verified": false,
+        "physical_schema_verified": false,
+        "pruning_authorized": false
+      },
+      "physical_expression_input_evidence": {
+        "version": "physical-expression-input-evidence:1",
+        "rules": "spark:anchored-physical-expression-input:1",
+        "snapshot": {
+          "sql_sha256": "cd9b6301dd5f7af44eecb164ee155f7b9e3642d148b9135a59c5f76c23d6cc3c",
+          "dialect": "spark",
+          "sqlglot": "30.31.0",
+          "schema_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        },
+        "semantics": "STATIC_EXPRESSION_INPUT_ONLY",
+        "witnesses": [
+          {
+            "use_index": 0,
+            "consumer": {
+              "kind": "PROJECTION_EXPRESSION_INPUT",
+              "port": {
+                "statement": 1,
+                "scope": "1:1",
+                "slot": 1
+              },
+              "output_position": {
+                "start": 45,
+                "end": 46,
+                "line": 1,
+                "column_end": 46
+              },
+              "role": "VALUE"
+            },
+            "binding": {
+              "kind": "SQL_NAMED_RELATION_COLUMN",
+              "scope": "1:1",
+              "column_position": {
+                "start": 25,
+                "end": 28,
+                "line": 1,
+                "column_end": 28
+              },
+              "qualifier_position": {
+                "start": 23,
+                "end": 24,
+                "line": 1,
+                "column_end": 24
+              },
+              "relation_instance": {
+                "statement": 1,
+                "declaration_scope": "1:1",
+                "name": "t",
+                "declaration_position": {
+                  "start": 68,
+                  "end": 69,
+                  "line": 1,
+                  "column_end": 69
+                },
+                "table_part_positions": [
+                  {
+                    "start": 52,
+                    "end": 57,
+                    "line": 1,
+                    "column_end": 57
+                  },
+                  {
+                    "start": 58,
+                    "end": 67,
+                    "line": 1,
+                    "column_end": 67
+                  }
+                ]
+              },
+              "via": [],
+              "terminal_column_position": {
+                "start": 25,
+                "end": 28,
+                "line": 1,
+                "column_end": 28
+              },
+              "terminal_qualifier_position": {
+                "start": 23,
+                "end": 24,
+                "line": 1,
+                "column_end": 24
+              }
+            },
+            "value_equivalence_verified": false
+          }
+        ],
+        "protected_output_dependency_verified": false,
+        "rowset_verified": false,
+        "pruning_authorized": false
+      }
+    }
+  }
+}
