@@ -13,7 +13,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope
 from sqlglot.tokens import TokenType
 
-from app.services.subfield_parser import parse_one_slice, parse_with_json_path_positions
+from app.services.subfield_parser import neutral_spark_prefix_ordinal, parse_one_slice, parse_with_json_path_positions
 
 
 @dataclass(frozen=True)
@@ -234,13 +234,19 @@ def statement_parts(sql, dialect="hive", *, reliable=False):
         yield tokens[first:], len(sql), False
 
 
-def parse_at(sql, start, end, dialect):
-    node = parse_one_slice(sql[start:end], dialect)
+def parse_at(sql, start, end, dialect, *, original_recovery_slice=False):
+    fragment = sql[start:end]
+    node = parse_one_slice(fragment, dialect, original_recovery_slice=original_recovery_slice)
     for child in node.walk():
-        literal = child.meta.get("null_token_position")
-        if literal:
-            literal["start"] += start
-            literal["end"] += start
+        for name in ("null_token_position", "json_path_position"):
+            literal = child.meta.get(name)
+            if not literal:
+                continue
+            lo, hi = literal["start"], literal["end"]
+            if not 0 <= lo < hi <= len(fragment):
+                child.meta.pop(name, None)
+                continue
+            literal["start"], literal["end"] = start + lo, start + hi
             last = literal["end"] - 1
             literal["line"] = sql.count("\n", 0, last) + 1
             literal["column_end"] = last - sql.rfind("\n", 0, last)
@@ -260,12 +266,12 @@ class StatementFailure:
     message: str
 
 
-def parse_slice(sql, start, end, dialect, line, cache):
+def parse_slice(sql, start, end, dialect, line, cache, *, original_recovery_slice=False):
     """Memoize only position-adjusted parse outcomes, before any scope analysis."""
-    key = (dialect, start, end)
+    key = (dialect, start, end, original_recovery_slice)
     if key not in cache:
         try:
-            cache[key] = parse_at(sql, start, end, dialect)
+            cache[key] = parse_at(sql, start, end, dialect, original_recovery_slice=original_recovery_slice)
         except SqlglotError as err:
             errors = getattr(err, "errors", ())
             description = errors[0]["description"] if errors else type(err).__name__
@@ -2033,6 +2039,8 @@ class Analysis:
         if cache is None:
             cache = {}
         statements = []
+        authentic_spark = (reliable and not hive_macros and self.dialect == "spark"
+                            and not any(tag in self.sql for tag in ("${", "{%", "{{")))
         for idx, (tokens, end, terminated) in enumerate(
             statement_parts(self.sql, self.dialect, reliable=reliable), 1
         ):
@@ -2043,7 +2051,8 @@ class Analysis:
                     macro = macro_definition(self.sql, tokens, end, terminated, idx, cache)
                     statements.append((idx, macro, tokens))
                     continue
-            node = parse_slice(self.sql, start, end, self.dialect, tokens[0].line, cache)
+            node = parse_slice(self.sql, start, end, self.dialect, tokens[0].line, cache,
+                               original_recovery_slice=authentic_spark)
             statements.append((idx, node, None))
         return statements
 
@@ -2101,7 +2110,13 @@ class Analysis:
                 self.allow_text_map_evidence = not any(
                     w.args.get("udfs") for w in only_statement.find_all(exp.With)
                 )
+        # Keep the original full list for feature-eligibility gates above.
+        # Suppress only the verified auxiliary diagnostic; no new proof is
+        # authorized by treating this script as a standalone statement.
+        neutral = neutral_spark_prefix_ordinal(self.sql, self.dialect, statements) if parsed else None
         for index, statement, declaration_tokens in statements:
+            if index == neutral:
+                continue
             self.statement = index
             if self.on_statement is not None:
                 self.on_statement(index, statement, parsed)
@@ -2194,7 +2209,7 @@ class Analysis:
             except SqlglotError as err:
                 self.unknown("SCOPE_ERROR", query)
                 self.unknowns[-1]["message"] = str(err)
-        if sum(tokens is None for _, _, tokens in statements) > 1:
+        if sum(tokens is None and index != neutral for index, _, tokens in statements) > 1:
             self.unknowns.append({"code": "CROSS_STATEMENT_BINDING_UNVERIFIED",
                                   "statement": None, "position": None})
         gaps = {u["statement"] for u in self.unknowns}
