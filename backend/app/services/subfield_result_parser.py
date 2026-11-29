@@ -19,7 +19,8 @@ from sqlglot.parsers.hive import HiveParser
 from sqlglot.parsers.spark import SparkParser
 from sqlglot.tokens import TokenType
 
-from app.services.subfield_hive_path import as_json_path, written_path
+from app.services.subfield_hive_path import HIVE_LITERAL_GAP, as_json_path, written_path as hive_written_path
+from app.services.subfield_spark_path import SPARK_LITERAL_GAP, written_path as spark_written_path
 from app.services.subfield_template_relations import mark_table_templates
 
 
@@ -31,8 +32,21 @@ def _spark_pruning_named_struct(args):
     return call
 
 
+def _pruning_json_extract(args):
+    if len(args) != 2:
+        return exp.Anonymous(this="get_json_object", expressions=args)
+    # Keep the original path expression before SQLGlot applies its own
+    # JSONPath grammar, including inside a macro definition.
+    call = exp.JSONExtractScalar(this=args[0], expression=args[1])
+    call.meta["pruning_native_get_json_object"] = True
+    return call
+
+
 class _SparkPruningParser(SparkParser):
-    FUNCTIONS = {**SparkParser.FUNCTIONS, "NAMED_STRUCT": _spark_pruning_named_struct}
+    FUNCTIONS = {
+        **SparkParser.FUNCTIONS, "NAMED_STRUCT": _spark_pruning_named_struct,
+        "GET_JSON_OBJECT": _pruning_json_extract,
+    }
 
     def _is_fixed_struct_key(self, key):
         pos = key.meta.get("start")
@@ -56,18 +70,8 @@ class _SparkPruningDialect(Spark):
     Parser = _SparkPruningParser
 
 
-def _hive_pruning_json_extract(args):
-    if len(args) != 2:
-        return exp.Anonymous(this="get_json_object", expressions=args)
-    # Hive's SQLGlot builder would normalize away the written second
-    # argument before we could compare it with the native Hive grammar.
-    call = exp.JSONExtractScalar(this=args[0], expression=args[1])
-    call.meta["pruning_hive_get_json_object"] = True
-    return call
-
-
 class _HivePruningParser(HiveParser):
-    FUNCTIONS = {**HiveParser.FUNCTIONS, "GET_JSON_OBJECT": _hive_pruning_json_extract}
+    FUNCTIONS = {**HiveParser.FUNCTIONS, "GET_JSON_OBJECT": _pruning_json_extract}
 
 
 class _HivePruningDialect(Hive):
@@ -97,6 +101,9 @@ _FORMAL_SCALARS = {
 }
 _FORMAL_COLLECTION_ARITY = {exp.DType.ARRAY: 1, exp.DType.MAP: 2}
 _SET = re.compile(r"SET\s+([\w.-]+)\s*=\s*[^;]+", re.I)
+_SPARK_STRING_ESCAPE_MODE = re.compile(
+    r"(?i:SET)\s+spark\.sql\.parser\.escapedStringLiterals\s*=\s*((?i:true|false))"
+)
 _SET_LOCATION = re.compile(r"SET\s+([A-Za-z0-9_.-]{1,128})\s*=\s*(?=[^\s;])", re.I | re.ASCII)
 _MAX_SET_LOCATIONS = 3
 # These configure resources, execution strategy, or admission of an existing
@@ -483,8 +490,10 @@ def _normalize_view_partitions(text: str, dialect: Dialect) -> str:
     return text
 
 
-def _parse_at(sql: str, start: int, end: int, dialect: Dialect, lines: list[int]):
+def _parse_at(sql: str, start: int, end: int, dialect: Dialect, lines: list[int], *, keep_sql_escapes=None):
     node = sqlglot.parse_one(_normalize_view_partitions(sql[start:end], dialect), read=dialect)
+    hive = isinstance(dialect, _HivePruningDialect)
+    spark = isinstance(dialect, _SparkPruningDialect)
     for part in node.walk():
         meta = part.meta
         if "start" in meta and "end" in meta:
@@ -492,11 +501,12 @@ def _parse_at(sql: str, start: int, end: int, dialect: Dialect, lines: list[int]
             meta["end"] += start
             meta["line"] = bisect_right(lines, meta["end"])
             meta["col"] = meta["end"] - lines[meta["line"] - 1] + 1
-            if isinstance(dialect, _HivePruningDialect) and isinstance(part, exp.Literal) and part.is_string:
+            if (hive or spark) and isinstance(part, exp.Literal) and part.is_string:
                 raw = sql[meta["start"]:meta["end"] + 1]
                 if raw.startswith("'$"):
                     # Literal arguments can also be forwarded into a macro.
-                    meta["pruning_hive_written_path"] = written_path(raw)
+                    meta["pruning_written_json_path"] = (hive_written_path(raw) if hive
+                                                         else spark_written_path(raw, keep_sql_escapes=keep_sql_escapes))
     return node
 
 
@@ -578,7 +588,7 @@ def _expand_macros(node, macros, dialect):
             )
             for path_read in body.find_all(exp.JSONExtractScalar, exp.JSONExtract):
                 path = path_read.expression
-                if (not path_read.meta.get("pruning_hive_get_json_object")
+                if (not path_read.meta.get("pruning_native_get_json_object")
                         and isinstance(path, exp.Literal) and path.is_string):
                     path_read.set("expression", dialect.to_json_path(path))
             return expand(body, (*stack, name))
@@ -601,9 +611,10 @@ def _normalize_bigint_cast(node, macros, function_bindings):
             call.replace(cast)
 
 
-def _finalize_hive_json_paths(node, *, native):
+def _finalize_native_json_paths(node, *, native, hive):
+    gap_reason = HIVE_LITERAL_GAP if hive else SPARK_LITERAL_GAP
     for value in list(node.find_all(exp.JSONExtractScalar)):
-        if not value.meta.get("pruning_hive_get_json_object"):
+        if not value.meta.get("pruning_native_get_json_object"):
             continue
         if not native or isinstance(value.parent, exp.Dot):
             call = exp.Anonymous(this="get_json_object", expressions=[value.this, value.expression])
@@ -613,13 +624,17 @@ def _finalize_hive_json_paths(node, *, native):
         field = value.expression
         while isinstance(field, exp.Paren):
             field = field.this
-        selectors, exact = (field.meta.get("pruning_hive_written_path", ((), False))
+        if not hive and not isinstance(field, (exp.Literal, exp.JSONPath)):
+            # A computed Spark argument has no written literal to verify.
+            # Keep its existing dynamic-key evidence and follow its inputs.
+            continue
+        selectors, exact = (field.meta.get("pruning_written_json_path", ((), False))
                             if isinstance(field, exp.Literal) else ((), False))
         if exact:
             value.set("expression", as_json_path(selectors))
         else:
-            value.meta["pruning_hive_path_gap"] = selectors
-        if selectors:
+            value.meta["pruning_native_path_gap"] = (selectors, gap_reason)
+        if hive and selectors:
             value.meta["pruning_hive_member_lookup"] = True
 
 
@@ -753,7 +768,7 @@ def _read_external_macros(sql, reader, hive_like):
                 complete = False
             else:
                 # The separate definitions have no coordinates in the ETL
-                # source. Keep semantic markers about the written Hive
+                # source. Keep semantic markers about the written JSON
                 # literal; actual arguments retain their own positions.
                 for part in macros[name].body.walk():
                     for key in ("start", "end", "line", "col"):
@@ -915,8 +930,8 @@ def parse_result_statements(
     lines = [0] + [match.end() for match in re.finditer("\n", sql)]
     # Don't describe a setting as active if unrendered control may have
     # conditionally emitted it. The normal completeness result is unchanged.
-    settings_are_locatable = (unresolved_settings is not None and hive_like
-                              and complete and not _FM_OTHER_CONTROL.search(normalized))
+    statements_unconditional = complete and not _FM_OTHER_CONTROL.search(normalized)
+    settings_are_locatable = unresolved_settings is not None and hive_like and statements_unconditional
     supplied_macros, external_complete = _read_external_macros(udf_sql, reader, hive_like)
     macros = dict(supplied_macros)
     function_bindings = {}
@@ -939,6 +954,7 @@ def parse_result_statements(
     unbound_sink_has_closed_prelude = True
     resource_prelude_open = True
     spark_layout_configured = False
+    spark_keep_sql_escapes = None
     for index, (task, start, end) in enumerate(slices):
         if task != current_task:
             macros = dict(supplied_macros)
@@ -947,6 +963,7 @@ def parse_result_statements(
             current_task = task
             resource_prelude_open = True
             spark_layout_configured = False
+            spark_keep_sql_escapes = None
         statement = normalized[start:end].rstrip()
         unsupported_statement = False
         if fm_sink is not None and fm_sink.literal is None and end <= fm_sink.offset:
@@ -1007,7 +1024,7 @@ def parse_result_statements(
                 # The following ADD goes through the existing resource path.
                 continue
             resource_prelude_open = False
-            node = _parse_at(normalized, start, end, reader, lines)
+            node = _parse_at(normalized, start, end, reader, lines, keep_sql_escapes=spark_keep_sql_escapes)
             if spark and isinstance(node, (exp.Create, exp.Drop)) and node.kind in {"FUNCTION", "MACRO"}:
                 unresolved_function_ddl = True
             if hive_like and (drop := _drop_partition_signature(node)):
@@ -1051,8 +1068,8 @@ def parse_result_statements(
                     complete &= expanded
                     _normalize_bigint_cast(node, macros, function_bindings)
                 complete &= _mark_template_references(node)
-                if hive:
-                    _finalize_hive_json_paths(node, native=native_json)
+                if hive or spark:
+                    _finalize_native_json_paths(node, native=native_json, hive=hive)
                 if spark_layout_configured and _observes_execution_layout(node):
                     complete = False
                 node.meta["pruning_export_task"] = task
@@ -1076,6 +1093,13 @@ def parse_result_statements(
         except (SqlglotError, RecursionError):
             complete = False
             unsupported_statement = True
+        if spark and unsupported_statement:
+            # An explicit mode identifies the JSON key here, but it also
+            # changes other string semantics. Do not make this SET operational
+            # or use it to reopen script-wide negative evidence.
+            mode = (_SPARK_STRING_ESCAPE_MODE.fullmatch(sql[start:end].rstrip())
+                    if statements_unconditional else None)
+            spark_keep_sql_escapes = mode[1].lower() == "true" if mode else None
         if (unsupported_statement and settings_are_locatable and unresolved_settings is not None
                 and len(unresolved_settings) < _MAX_SET_LOCATIONS
                 and (location := _SET_LOCATION.match(sql, start, end))):

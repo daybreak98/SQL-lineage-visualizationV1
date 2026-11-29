@@ -8,7 +8,6 @@ from sqlglot.errors import OptimizeError, SqlglotError
 from sqlglot.jsonpath import parse as parse_path
 from sqlglot.optimizer.scope import Scope, build_scope
 
-from app.services.subfield_hive_path import HIVE_LITERAL_GAP
 from app.services.subfield_template_relations import DYNAMIC_NAMESPACE, possibly_names_source
 
 from app.services.subfield_branch_guards import (
@@ -102,7 +101,7 @@ def _nonnull_operand(term):
 def _native_json_nonnull_column(term):
     first = value = _nonnull_operand(term)
     while isinstance(value, exp.JSONExtractScalar) and value.meta.get("pruning_json_text_extraction"):
-        if "pruning_hive_path_gap" in value.meta:
+        if "pruning_native_path_gap" in value.meta:
             return None
         keys, exact = _tokens(value.expression)
         if not exact or not keys or any(kind != "key" for kind, _ in keys):
@@ -716,25 +715,26 @@ class _Walker:
                     self.relation(relation, None, (), "gap", join, "unsupported_natural_join")
 
     def extract(self, value, field, scope, path, mode, evidence, reason, alias_first=False,
-                key_literal=False, json_text_result=False, hive_member_lookup=False, hive_path_gap=None):
-        if hive_path_gap is not None:
-            tokens, exact = hive_path_gap, False
+                key_literal=False, json_text_result=False, hive_member_lookup=False, native_path_gap=None):
+        if native_path_gap is not None:
+            tokens, gap_reason = native_path_gap
+            exact = False
         elif key_literal:
             tokens, exact = (((("key", field.this),), True)
                              if isinstance(field, exp.Literal) and field.is_string else ((), False))
         else:
             tokens, exact = _tokens(field)
         wildcard = exact and any(kind == "any_element" for kind, _ in tokens)
-        if (hive_member_lookup and (not path or wildcard or hive_path_gap is not None)
+        if (hive_member_lookup and (not path or wildcard or native_path_gap is not None)
                 and any(kind == "key" for kind, _ in tokens[1:]) and not _hive_lookup_selectors(evidence)):
             # Keep the original lookup tag even when a wildcard obscures
             # the later result shape. Never attach it to a different path.
             evidence = _HiveMemberLookup(evidence, tokens)
-        if hive_path_gap is not None:
+        if native_path_gap is not None:
             # Proven selectors locate the input, not the result shape of
             # an unverified suffix. Never push a later path through it.
-            self.value(value, scope, tokens, "gap", evidence, HIVE_LITERAL_GAP, alias_first)
-            self.value(field, scope, (), "gap", None, HIVE_LITERAL_GAP, alias_first)
+            self.value(value, scope, tokens, "gap", evidence, gap_reason, alias_first)
+            self.value(field, scope, (), "gap", None, gap_reason, alias_first)
         elif wildcard and path:
             # A wildcard can aggregate matches into a new JSON result. An
             # index into that result is not an index into the input array.
@@ -756,7 +756,7 @@ class _Walker:
         if isinstance(expr, exp.Null) or isinstance(expr, exp.Literal) and expr.is_string:
             return True
         if (type(expr) is not exp.JSONExtractScalar or set(expr.args) - {"this", "expression"}
-                or "pruning_hive_path_gap" in expr.meta):
+                or "pruning_native_path_gap" in expr.meta):
             return False
         path, exact = _tokens(expr.expression)
         # Only fixed member extraction over one actual table column is
@@ -870,7 +870,7 @@ class _Walker:
             self.extract(node.this, node.expression, scope, path, mode, evidence or node, reason, alias_first,
                          json_text_result=node.meta.get("pruning_json_text_extraction", False),
                          hive_member_lookup=node.meta.get("pruning_hive_member_lookup", False),
-                         hive_path_gap=node.meta.get("pruning_hive_path_gap"))
+                         native_path_gap=node.meta.get("pruning_native_path_gap"))
         elif isinstance(node, (exp.FromJson, exp.JSONFormat, exp.ParseJSON)):
             # SQL serialization can validate, normalize, omit, and reorder
             # fields. Do not push an output path through as an input path or

@@ -84,6 +84,8 @@ Hive 显式使用 `[*]` 时也一样：后面读到的 `[1]` 可能是展开后�
 
 **Hive 路径按原 SQL 判断。** Hive 3.1.3 中，`$.obj["leaf"]` 可能返回整个 `obj`，并不等同于 `$.obj.leaf`；`$.a/b` 也可能读取键 `a`。如果不能确认其余路径，只把已能定位的那段 JSON 判为不确定，无关键仍可剪。填候选路径时仍按原表的实际键来写；例如含冒号的一个键写成 `$["ns:key"]`。参见 [Hive 原生实现](https://github.com/apache/hive/blob/rel/release-3.1.3/ql/src/java/org/apache/hadoop/hive/ql/udf/UDFJson.java#L123-L229)。
 
+**Spark 也按实际路径判断，但不套用 Hive 的解释。** Spark 中 `$.obj:leaf` 读的是一个叫 `obj:leaf` 的键，不是 `obj` 下的 `leaf`；检查原表时用 `$["obj:leaf"]`。普通路径不受影响。路径含 SQL 转义而未确认 Spark 会话的转义方式时，不猜键名，只保护两种写法都能确认的那段 JSON；连父路径也无法确认时，保护实际输入的 JSON 列。显式设置可确认键名，但不是其他键可剪的证明。参见 [Spark 原生路径解析](https://github.com/apache/spark/blob/v3.5.5/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/jsonExpressions.scala#L53-L96)。
+
 **展开列没有出现在最终 SELECT。** 例如：
 
 ```sql

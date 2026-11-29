@@ -29,12 +29,12 @@ def test_hive_quoted_brackets_cannot_exclude_a_sibling_of_the_written_object(suf
     assert rows["$.obj.hidden"]["evidence"][0]["path"] == "$.obj"
 
 
-def test_canonical_hive_path_and_existing_spark_parse_stay_narrow():
+def test_canonical_hive_and_spark_paths_stay_narrow():
     sql = "SELECT get_json_object(payload, '$.obj.leaf') FROM db.events"
     paths = ["$.obj.leaf", "$.obj.hidden", "$.outside"]
     wanted = {"$.obj.leaf": "KEEP", "$.obj.hidden": "PRUNE", "$.outside": "PRUNE"}
     assert states(sql, paths) == wanted
-    assert states(sql.replace(".obj.leaf", '.obj["leaf"]'), paths, "spark") == wanted
+    assert states(sql, paths, "spark") == wanted
 
 
 def test_hive_can_read_a_real_index_hidden_inside_a_quoted_bracket():
