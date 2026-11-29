@@ -65,9 +65,9 @@ def test_qualified_quoted_name_still_binds_normally():
 
 def test_ambiguous_comparison_value_does_not_eliminate_a_reachable_branch():
     sql = """WITH u AS (
-       SELECT 'clk' AS kind, 'clk' AS match_tag, get_json_object(payload, '$.used') AS v FROM events
-       UNION ALL SELECT 'show' AS kind, 'clk' AS match_tag, 'other' AS v)
-       SELECT if(u.kind="match_tag",u.v,NULL) AS picked FROM u"""
+       SELECT 'clk' AS kind, 'clk' AS tag, get_json_object(payload, '$.used') AS v FROM events
+       UNION ALL SELECT 'show' AS kind, 'clk' AS tag, 'other' AS v)
+       SELECT if(u.kind="tag",u.v,NULL) AS picked FROM u"""
     result = states(entries(sql))
     assert result["$.used"] in {"KEEP", "UNKNOWN"}
     assert result["$.outside"] == "PRUNE"
