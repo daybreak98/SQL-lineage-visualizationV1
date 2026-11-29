@@ -4,6 +4,8 @@ import logging
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Request
+from sqlglot import Dialect
+from sqlglot.tokens import TokenType
 from pydantic import BaseModel, Field, model_validator
 
 from app.middleware.local_delivery import MAX_SQL_CHARS
@@ -72,6 +74,17 @@ class SubfieldRequest(BaseModel):
         return value
 
 
+def _has_insert_token(sql: str) -> bool:
+    # Cheap lexical admission only. WriteScope's same-run statement events,
+    # not this probe, determine supported writes and build their evidence.
+    if "insert" not in sql.lower():
+        return False
+    try:
+        return any(tok.token_type is TokenType.INSERT for tok in Dialect.get_or_raise("spark").tokenize(sql))
+    except Exception:
+        return False  # Keep normal parser/recovery behavior on lexical errors.
+
+
 @router.post("/sql/subfield-lineage")
 def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http_request: Request = None) -> dict:
     if isinstance(request, CompositionRequest):
@@ -82,29 +95,36 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
     schemas = {relation: schema.model_dump(exclude={"select_star_order"} if schema.select_star_order is None else None)
                for relation, schema in (request.source_schemas or {}).items()}
     reviewing = request.protected_outputs is not None or request.candidate_keys is not None
+    scope_enabled = (request.dialect == "spark" and http_request is not None
+                     and getattr(http_request.app.state, "etl_write_scope_enabled", False) is True)
+    explicit_scope = scope_enabled and getattr(
+        http_request.app.state, "etl_write_scope_explicitly_enabled", True) is True
+    scope_request = request.protected_outputs is None and not request.include_two_step_evidence
+    automatic_scope = scope_enabled and scope_request and _has_insert_token(request.sql)
     lexical_protection = bool(request.protected_outputs) and any("select_star_order" in s for s in schemas.values())
     # A legacy selector addresses lexical slots. Never reuse a warmed
     # unselected response whose root slots may have an expanded layout.
-    key = None if lexical_protection else fact_key(http_request, request.sql, request.dialect, schemas, analyze_subfields)
-    result = read_facts(key)
+    key = None if lexical_protection else fact_key(http_request, request.sql, request.dialect, schemas, analyze_subfields, etl=automatic_scope)
+    result = read_facts(key, etl=automatic_scope)
+    # A03 snapshots carry analysis output only. Keep the write block aside
+    # so both cold and warm responses attach it after the current review.
+    write_block = result.pop("etl_write_scope", None) if automatic_scope and result is not None else None
     write_scope = local_reads = None
     retained = result.pop("_two_step_v1", None) if result is not None else None
     if result is None:
         try:
             hooks = {}
-            if (request.dialect == "spark" and http_request is not None
-                    and getattr(http_request.app.state, "etl_write_scope_enabled", False) is True):
-                if request.protected_outputs is None and not request.include_two_step_evidence:
-                    from app.services.etl_write_scope import WriteScope
+            if automatic_scope or (explicit_scope and scope_request):
+                from app.services.etl_write_scope import WriteScope
 
-                    write_scope = WriteScope()
-                    hooks = {"observe_bound_query": write_scope.observe_query,
-                             "observe_statement": write_scope.observe_statement}
-                elif request.protected_outputs and request.candidate_keys:
-                    from app.services.etl_write_scope import SelectedRootReads
+                write_scope = WriteScope()
+                hooks = {"observe_bound_query": write_scope.observe_query,
+                         "observe_statement": write_scope.observe_statement}
+            elif explicit_scope and request.protected_outputs and request.candidate_keys:
+                from app.services.etl_write_scope import SelectedRootReads
 
-                    local_reads = SelectedRootReads(request.protected_outputs)
-                    hooks = {"observe_bound_query": local_reads.observe}
+                local_reads = SelectedRootReads(request.protected_outputs)
+                hooks = {"observe_bound_query": local_reads.observe}
             if lexical_protection:
                 hooks["allow_root_ordered_star"] = False
             result = analyze_subfields(request.sql, request.dialect, schemas, **hooks)
@@ -112,7 +132,13 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
             raise HTTPException(status_code=422, detail={
                 "code": "CONFLICTING_SOURCE_SCHEMAS", "relations": exc.relations,
             }) from exc
-        if not reviewing:
+        if automatic_scope:
+            write_block = write_scope.result(result["coverage"]["parsed"] and not result["coverage"]["partial"])
+            if write_block is not None and write_block.get("writes"):
+                # Publish the same-run facts and scoped writes atomically.
+                # Request-specific review must never enter this snapshot.
+                propose_facts(http_request, key, {**result, "etl_write_scope": write_block}, etl=True)
+        elif not reviewing:
             propose_facts(http_request, key, result)
     if reviewing:
         from app.services.subfield_review import build_review
@@ -149,8 +175,8 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
                 logging.getLogger(__name__).debug("Optional two-step evidence unavailable", exc_info=True)
     if local_reads is not None and result["coverage"]["parsed"] and not result["coverage"]["partial"]:
         local_reads.publish(result, [item.model_dump() for item in request.candidate_keys])
-    if write_scope is not None:
-        block = write_scope.result(result["coverage"]["parsed"] and not result["coverage"]["partial"])
-        if block is not None:
-            result = {**result, "etl_write_scope": block}
+    if write_scope is not None and not automatic_scope:
+        write_block = write_scope.result(result["coverage"]["parsed"] and not result["coverage"]["partial"])
+    if write_block is not None:
+        result = {**result, "etl_write_scope": write_block}
     return result

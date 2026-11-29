@@ -1,7 +1,8 @@
 """Opt-in, single-local-user fact snapshots. No ASTs, reviews or disk writes.
 
 SUBFIELD_FACT_CACHE=1 enables this for the existing 30-second local guard.
-Unset/0 bypasses and clears it on the next request. Restart on rule/config changes.
+Unset/0 bypasses and clears the ordinary facts store. Automatic A03 writes
+have a separate bounded snapshot store; explicit 0 also clears that store.
 This is not a multi-user cache. Payload bounds are not a process RSS bound.
 """
 from collections import OrderedDict
@@ -62,6 +63,8 @@ class FactSnapshots:
 
 
 snapshots = FactSnapshots()
+etl_snapshots = FactSnapshots()
+ETL_SNAPSHOT_VERSION = "etl-write-scope-static-v1"
 MAX_DESCRIPTOR_BYTES = 16 * 1024
 MAX_FILL_SECONDS = 0.25
 
@@ -70,6 +73,20 @@ def enabled(request):
     if os.environ.get("SUBFIELD_FACT_CACHE") != "1":
         snapshots.clear()
         return False
+    return _trusted_local(request)
+
+
+def etl_enabled(request):
+    # Preserve an explicit cache disable. A default A03 request has a
+    # separate bounded cache without enabling ordinary fact caching.
+    if (os.environ.get("SUBFIELD_FACT_CACHE") not in (None, "1")
+            or getattr(request.app.state, "etl_write_scope_enabled", False) is not True):
+        etl_snapshots.clear()
+        return False
+    return _trusted_local(request)
+
+
+def _trusted_local(request):
     # There is no authenticated user/tenant model in the current workbench.
     # Never enable this cache for authenticated requests or a changed guard.
     guards = [m for m in request.app.user_middleware if m.cls is LocalDeliveryGuardMiddleware]
@@ -86,58 +103,73 @@ class FactCacheRoute(APIRoute):
 
         async def route(request: Request):
             started = monotonic()
-            state = None
-            try:
-                if enabled(request):
-                    state = {"pending": None, "generation": snapshots.generation}
-                    request.state.subfield_fact_cache = state
-            except Exception:
-                pass  # Optional cache must not change the API error contract.
+            states = []
+            for attr, store, policy in (
+                ("subfield_fact_cache", snapshots, enabled),
+                ("subfield_etl_fact_cache", etl_snapshots, etl_enabled),
+            ):
+                try:
+                    if policy(request):
+                        state = {"pending": None, "generation": store.generation}
+                        setattr(request.state, attr, state)
+                        states.append((attr, store, policy, state))
+                except Exception:
+                    pass  # Optional cache must not change the API error contract.
             try:
                 response = await original(request)
-                # The sync worker can only propose bytes. It cannot publish
-                # after cancellation/timeout; slow paths never populate.
-                if state and state["pending"] and response.status_code == 200:
-                    try:
-                        if monotonic() - started <= MAX_FILL_SECONDS and enabled(request):
-                            key, value = state["pending"]
-                            snapshots.put(key, value, state["generation"])
-                    except Exception:
-                        pass
+                # The sync worker only proposes bytes. Cancelled and slow
+                # paths cannot populate either independent cache.
+                if response.status_code == 200 and monotonic() - started <= MAX_FILL_SECONDS:
+                    for _, store, policy, state in states:
+                        try:
+                            if state["pending"] and policy(request):
+                                key, value = state["pending"]
+                                store.put(key, value, state["generation"])
+                        except Exception:
+                            pass
                 return response
             finally:
-                if state is not None:
+                for attr, _, _, state in states:
                     state["pending"] = None
-                request.state.subfield_fact_cache = None
+                    setattr(request.state, attr, None)
 
         return route
 
 
-def fact_key(request, sql, dialect, schemas, analyzer):
-    if request is None or not getattr(request.state, "subfield_fact_cache", None):
+def _state(request, etl):
+    return getattr(request.state, "subfield_etl_fact_cache" if etl else "subfield_fact_cache", None)
+
+
+def fact_key(request, sql, dialect, schemas, analyzer, *, etl=False):
+    if request is None or not _state(request, etl):
         return None
     try:
         # No sorting/folding/SQL normalization; JSON lists and dict order stay.
-        raw = json.dumps(["facts-v2:two-step-v1", sql, dialect, schemas], ensure_ascii=False,
+        version = ETL_SNAPSHOT_VERSION if etl else "facts-v2:two-step-v1"
+        raw = json.dumps([version, sql, dialect, schemas], ensure_ascii=False,
                          separators=(",", ":"), allow_nan=False).encode("utf-8")
         return (analyzer, sqlglot.__version__, raw) if len(raw) <= MAX_DESCRIPTOR_BYTES else None
     except Exception:
         return None
 
 
-def read_facts(key):
+def read_facts(key, *, etl=False):
     try:
-        raw = snapshots.get(key) if key is not None else None
+        store = etl_snapshots if etl else snapshots
+        raw = store.get(key) if key is not None else None
         return json.loads(raw) if raw is not None else None
     except Exception:
         return None
 
 
-def propose_facts(request, key, result):
+def propose_facts(request, key, result, *, etl=False):
     if key is None:
         return
     try:
-        state = getattr(request.state, "subfield_fact_cache", None)
+        state = _state(request, etl)
+        store = etl_snapshots if etl else snapshots
+        if ("etl_write_scope" in result) != etl:
+            return
         coverage = result.get("coverage", {})
         # Semantic unknowns are static evidence too; keep them exactly. Only
         # failed/partial parsing is excluded, never upgrade review conclusions.
@@ -145,7 +177,7 @@ def propose_facts(request, key, result):
                 or coverage.get("partial")):
             return
         raw = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        if len(raw) + len(key[2]) + len(key[1].encode("utf-8")) <= snapshots.max_entry_bytes:
+        if len(raw) + len(key[2]) + len(key[1].encode("utf-8")) <= store.max_entry_bytes:
             state["pending"] = (key, raw)
     except Exception:
         pass

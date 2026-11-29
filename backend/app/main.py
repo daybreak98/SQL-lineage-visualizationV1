@@ -13,7 +13,11 @@ from app.db.sqlite import run_migrations
 from app.middleware.local_delivery import LocalDeliveryGuardMiddleware
 
 app = FastAPI(title="SQL Lineage Workbench", version="0.3.0-c09")
-app.state.etl_write_scope_enabled = os.environ.get("SUBFIELD_ETL_WRITE_SCOPE") == "1"
+_etl_scope_setting = os.environ.get("SUBFIELD_ETL_WRITE_SCOPE")
+# Automatic write scope is on by default; an explicit 0 rolls it back.
+# Preserve the prior opt-in for the separate manual selected-root lane.
+app.state.etl_write_scope_enabled = _etl_scope_setting in (None, "1")
+app.state.etl_write_scope_explicitly_enabled = _etl_scope_setting == "1"
 
 run_migrations()
 
