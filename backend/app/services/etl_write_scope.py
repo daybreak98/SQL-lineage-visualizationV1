@@ -440,15 +440,25 @@ def _scalar_guard_position(a, node):
 
 class SelectedRootReads:
     """Only attach an already emitted literal-key read to its actual root."""
-    def __init__(self, protected):
+    def __init__(self, protected, *, joint_enabled=False):
+        self.joint_enabled = joint_enabled
         self.ports = {(p.statement, p.scope, p.slot) for p in protected[:64]}
         self.reads = {}
+        self.joint_review = None
+        self.all_ports = len(protected) <= 64
 
     def observe(self, a, event):
         try:
             self._observe(a, event)
         except (KeyError, TypeError, ValueError, AttributeError):
             self.reads.clear()
+        if self.joint_enabled and self.all_ports and len(self.ports) > 1:
+            try:
+                from app.services.subfield_selected_key_review import capture
+
+                self.joint_review = capture(a, event, self.ports)
+            except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+                self.joint_review = None
 
     def _observe(self, a, event):
         root = event["query"]
@@ -496,7 +506,7 @@ class SelectedRootReads:
     def publish(self, result, candidates):
         review = result.get("review") or {}
         assessment = review.get("candidate_assessment")
-        if not self.reads or not assessment or review.get("unmatched_protected_outputs"):
+        if not assessment or review.get("unmatched_protected_outputs"):
             return
         entries = assessment["entries"]
         from app.services.subfield_review import _ambiguous_legacy_key, _explicit_literal_identities
@@ -521,3 +531,7 @@ class SelectedRootReads:
                 entry.update(status="OBSERVED", reason="SCOPED_VALUE_READ_OBSERVED",
                              observation_scope="SELECTED_PROTECTED_OUTPUTS",
                              use_index=self.reads[identity])
+        if self.joint_review:
+            from app.services.subfield_selected_key_review import publish
+
+            publish(self.joint_review, result, candidates)

@@ -85,6 +85,17 @@ def _has_insert_token(sql: str) -> bool:
         return False  # Keep normal parser/recovery behavior on lexical errors.
 
 
+def _joint_review_request(request, http_request):
+    ports = request.protected_outputs
+    return (http_request is not None
+            and getattr(http_request.app.state, "a02_joint_review_enabled", False) is True
+            and request.dialect == "spark" and bool(request.candidate_keys)
+            and not request.include_two_step_evidence and ports is not None and len(ports) == 2
+            and ports[0].statement == ports[1].statement == 1
+            and bool(ports[0].scope) and ports[0].scope == ports[1].scope
+            and ports[0].slot != ports[1].slot)
+
+
 @router.post("/sql/subfield-lineage")
 def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http_request: Request = None) -> dict:
     if isinstance(request, CompositionRequest):
@@ -101,11 +112,15 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
         http_request.app.state, "etl_write_scope_explicitly_enabled", True) is True
     scope_request = request.protected_outputs is None and not request.include_two_step_evidence
     automatic_scope = scope_enabled and scope_request and _has_insert_token(request.sql)
+    joint_review = _joint_review_request(request, http_request)
+    # Selected evidence belongs to this review's actual resolver run. Never
+    # use or populate its ordinary analysis key with a review snapshot.
     lexical_protection = bool(request.protected_outputs) and any("select_star_order" in s for s in schemas.values())
     # A legacy selector addresses lexical slots. Never reuse a warmed
     # unselected response whose root slots may have an expanded layout.
-    key = None if lexical_protection else fact_key(http_request, request.sql, request.dialect, schemas, analyze_subfields, etl=automatic_scope)
-    result = read_facts(key, etl=automatic_scope)
+    key = None if joint_review or lexical_protection else fact_key(
+        http_request, request.sql, request.dialect, schemas, analyze_subfields, etl=automatic_scope)
+    result = None if joint_review else read_facts(key, etl=automatic_scope)
     # A03 snapshots carry analysis output only. Keep the write block aside
     # so both cold and warm responses attach it after the current review.
     write_block = result.pop("etl_write_scope", None) if automatic_scope and result is not None else None
@@ -114,7 +129,12 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
     if result is None:
         try:
             hooks = {}
-            if automatic_scope or (explicit_scope and scope_request):
+            if joint_review:
+                from app.services.etl_write_scope import SelectedRootReads
+
+                local_reads = SelectedRootReads(request.protected_outputs, joint_enabled=True)
+                hooks = {"observe_bound_query": local_reads.observe}
+            elif automatic_scope or (explicit_scope and scope_request):
                 from app.services.etl_write_scope import WriteScope
 
                 write_scope = WriteScope()
