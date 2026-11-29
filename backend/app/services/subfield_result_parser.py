@@ -529,6 +529,56 @@ def _mark_json_text_values(node, sql):
             value.meta["pruning_json_text_extraction"] = True
 
 
+
+# Retain only Spark schemas exercised by the bounded non-OUTER row rule.
+# A generic SQLGlot DataType is not validation of a Spark schema string.
+_FIXED_EXPLODE_ARRAY_DDL = re.compile(
+    r"ARRAY\s*<\s*(?:STRING|MAP\s*<\s*STRING\s*,\s*STRING\s*>)\s*>",
+    re.I | re.ASCII,
+)
+_FIXED_EXPLODE_PATH = re.compile(r"\s*,\s*'\$\.([A-Za-z_][A-Za-z0-9_]*)'\s*\)")
+_EXPLODE_ROW_BUILTINS = ("explode", "split", "from_json", "get_json_object")
+
+
+def _original_call_is(node, sql, name):
+    start, end = node.meta.get("start"), node.meta.get("end")
+    return (start is not None and end is not None and not isinstance(node.parent, exp.Dot)
+            and sql[start:end + 1].lower() == name)
+
+
+def _fixed_spark_explode_keys(node, sql):
+    """Nominate an original JSON carrier key, not a transformed array member."""
+    if any(w.args.get("udfs") for w in node.find_all(exp.With)):
+        return
+    for lateral in node.find_all(exp.Lateral):
+        generator = lateral.this
+        if (lateral.args.get("view") is not True or lateral.args.get("outer")
+                or lateral.args.get("cross_apply") or lateral.args.get("ordinality")
+                or len(lateral.alias_column_names) != 1 or type(generator) is not exp.Explode or generator.expressions
+                or not _original_call_is(generator, sql, "explode")):
+            continue
+        array = generator.this
+        if type(array) is exp.RegexpSplit:
+            name, argument_ok = "split", lambda text: text == ","
+        elif type(array) is exp.FromJson:
+            name, argument_ok = "from_json", _FIXED_EXPLODE_ARRAY_DDL.fullmatch
+        else:
+            continue
+        if set(array.args) != {"this", "expression"} or not _original_call_is(array, sql, name):
+            continue
+        literal, read = array.expression, array.this
+        if (not isinstance(literal, exp.Literal) or not literal.meta.get("pruning_plain_text_literal")
+                or not argument_ok(literal.this) or type(read) is not exp.JSONExtractScalar
+                or not read.meta.get("pruning_json_text_extraction")):
+            continue
+        column = read.this
+        if (not isinstance(column, exp.Column) or column.is_star or column.db
+                or (end := column.this.meta.get("end")) is None):
+            continue
+        if key := _FIXED_EXPLODE_PATH.match(sql, end + 1):
+            yield lateral, key[1]
+
+
 def _mark_template_references(node):
     markers = ("${", "{{", "{%")
     # Lexical normalization leaves quoted identifiers unchanged.
@@ -744,6 +794,8 @@ def parse_result_statements(
     function_bindings = {}
     complete &= external_complete
     results = []
+    fixed_explode_keys = []
+    rebound_explode_tasks = set()
     pending_drops = []
     routing_scopes = {}
     slices = []
@@ -778,16 +830,23 @@ def parse_result_statements(
             macro = _MACRO.fullmatch(statement) if hive_like else None
             if macro:
                 name = macro[1].lower()
+                if name in _EXPLODE_ROW_BUILTINS:
+                    rebound_explode_tasks.add(task)
                 macros[name] = _read_macro(normalized, start, start + len(statement), reader, lines, macro)
                 complete = complete and macros[name] is not None
                 continue
             drop = _DROP_MACRO.fullmatch(statement) if hive_like else None
             if drop:
-                macros.pop(drop[1].lower(), None)
+                name = drop[1].lower()
+                if name in _EXPLODE_ROW_BUILTINS:
+                    rebound_explode_tasks.add(task)
+                macros.pop(name, None)
                 continue
             registration = _TEMP_FUNCTION.fullmatch(statement) if hive_like else None
             if registration:
                 name = registration[1].lower()
+                if name in _EXPLODE_ROW_BUILTINS:
+                    rebound_explode_tasks.add(task)
                 # A separately supplied body describes this registered function.
                 # An in-script macro is a different binding, and a change of
                 # registered implementation makes a by-name body ambiguous.
@@ -835,6 +894,11 @@ def parse_result_statements(
                 if (dialect.lower() in {"hive", "spark"} and not unresolved_function_ddl
                         and "get_json_object" not in macros and "get_json_object" not in function_bindings):
                     _mark_json_text_values(node, sql)
+                if spark and complete and not udf_sql and not unresolved_function_ddl and not any(
+                    name in macros or name in function_bindings for name in _EXPLODE_ROW_BUILTINS
+                ):
+                    fixed_explode_keys.extend((task, lateral, key)
+                                              for lateral, key in _fixed_spark_explode_keys(node, sql))
                 if spark and not unresolved_function_ddl and not any(
                     name in macros or name in function_bindings for name in ("to_json", "named_struct")
                 ):
@@ -890,4 +954,8 @@ def parse_result_statements(
     for task, first in routing_scopes.items():
         following = [node for node in results[first:] if node.meta["pruning_export_task"] == task]
         complete &= _write_routing_is_independent(following)
+    if complete:
+        for task, lateral, key in fixed_explode_keys:
+            if task not in rebound_explode_tasks:
+                lateral.meta["pruning_fixed_explode_key"] = key
     return results, complete

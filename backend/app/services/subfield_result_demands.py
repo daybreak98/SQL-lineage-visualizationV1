@@ -494,6 +494,38 @@ class _Walker:
     def json_tuple(call):
         return isinstance(call, exp.Anonymous) and call.name.lower() == "json_tuple"
 
+    def _fixed_explode_row_control(self, scope, mode):
+        lateral = scope.expression
+        if (key := lateral.meta.get("pruning_fixed_explode_key")) is None:
+            return False
+        read = lateral.this.this.this
+        column = read.this
+        path, exact = _tokens(read.expression)
+        if not exact or path != (("key", key),):
+            return False
+        visible, certain_order = self.lateral_prefix(scope)
+        if not certain_order:
+            return False
+        name = _name(column.name)
+        if column.table:
+            source = self.sources(scope.parent).get(_name(column.table))
+            if not any(source is relation for relation in visible):
+                return False
+        else:
+            bindings = [relation for relation in visible if self.can_bind(relation, name) is not False]
+            source = bindings[0] if len(bindings) == 1 else None
+        if not isinstance(source, exp.Table) or self.can_bind(source, name) is False:
+            return False
+        columns, complete = self.schemas.get(_table(source), (set(), False))
+        # The pruning target is usually itself positive evidence to can_bind;
+        # it cannot override a complete source schema excluding the column.
+        if complete and name not in columns:
+            return False
+        # Ordinary explode emits zero rows for a null array, unlike OUTER.
+        # Only the original extractor can witness this row-count dependency.
+        self.relation(source, name, path, mode, read, "inner_explode_row_control")
+        return True
+
     def rows(self, scope, mode="read"):
         key = id(scope), mode
         if key in self.rows_seen:
@@ -504,7 +536,7 @@ class _Walker:
             self.note((), query, "ambiguous_relation_scope", True)
             return
         if isinstance(query, exp.Lateral):
-            if not self.json_tuple(query.this):
+            if not self.json_tuple(query.this) and not self._fixed_explode_row_control(scope, mode):
                 self.value(query.this, scope, (), "opaque", None, "lateral_row_control")
             return
         if isinstance(query, exp.UDTF):
