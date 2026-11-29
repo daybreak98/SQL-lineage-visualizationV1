@@ -9,9 +9,9 @@ PORTS = [dict(statement=1, scope='1:1', slot=n) for n in (1, 2)]
 KEYS = [dict(source='demo.events', column='payload', keys=['item_id', 'absent'])]
 
 
-def review(sql, ports=PORTS, **kwargs):
+def review(sql, ports=PORTS, *, candidates=KEYS, **kwargs):
     return analyze_subfield_lineage(SubfieldRequest(sql=sql, dialect='spark', protected_outputs=ports,
-                                                    candidate_keys=KEYS, **kwargs))
+                                                    candidate_keys=candidates, **kwargs))
 
 
 def test_direct_and_duplicate_key():
@@ -28,9 +28,34 @@ def test_direct_and_duplicate_key():
         assert [w['position']['start'] for w in reads] == [7,66]
         for w in reads:
             p = w['column_position']; assert sql[p['start']:p['end']] == 'payload'
-    single = review(A, PORTS[1:])['review']
-    assert len(single['observed_path_demands']['by_protected_output']) == 1
-    assert single['candidate_assessment']['entries'][0]['status'] == 'OBSERVED'
+    # A SQL-wide sibling read blocks an absence claim but cannot substitute
+    # for evidence tied to the selected projection occurrence.
+    candidates = [dict(KEYS[0], keys=['item_id', 'shop_id', 'absent'])]
+    for port, selected, sibling, start in [
+        (PORTS[0], 'item_id', 'shop_id', 7), (PORTS[1], 'shop_id', 'item_id', 66),
+    ]:
+        result = review(A, [port], candidates=candidates)
+        single = result['review']
+        [demand] = single['observed_path_demands']['by_protected_output']
+        assert demand['protected_output'] == demand['direct_extract_read']['port'] == port
+        assert demand['path_tokens'] == [dict(kind='key', value=selected)]
+        assert demand['direct_extract_read']['position']['start'] == start
+        assert [u['path'] for u in result['uses'] if u['kind'] == 'EXTRACT'] == ['$.item_id', '$.shop_id']
+        assessment = single['candidate_assessment']
+        assert assessment['status'] == 'UNKNOWN' and assessment['reason'] == 'LOCAL_OBSERVATION_ONLY'
+        assert len(assessment['entries']) == 3
+        assert {row['key']: (row['status'], row['reason']) for row in assessment['entries']} == {
+            selected: ('OBSERVED', 'OVERLAPS_OBSERVED_PATH'),
+            sibling: ('UNKNOWN', 'READ_OUTSIDE_SELECTED_OUTPUTS'),
+            'absent': ('NOT_OBSERVED_NEEDS_VALIDATION', 'KEY_EXISTENCE_AND_EFFECT_UNVERIFIED'),
+        }
+
+    duplicate = review(A.replace('$.shop_id', '$.item_id'), PORTS[1:])['review']
+    [demand] = duplicate['observed_path_demands']['by_protected_output']
+    assert demand['protected_output'] == demand['direct_extract_read']['port'] == PORTS[1]
+    assert demand['path_tokens'] == [dict(kind='key', value='item_id')]
+    assert demand['direct_extract_read']['position']['start'] == 66
+    assert duplicate['candidate_assessment']['entries'][0]['status'] == 'OBSERVED'
 
 
 def test_dynamic_and_ineligible_shapes():
