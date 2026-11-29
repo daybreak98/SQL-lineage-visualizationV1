@@ -8,29 +8,35 @@ def _analyze(sql, *, dialect="spark", scope="1:2"):
     ))
 
 
-def test_literal_spark_concat_matches_json_key_evidence_in_create_view():
+def test_create_view_reports_literal_key_but_does_not_guess_unverified_spark_concat():
     template = ("CREATE VIEW v AS WITH c AS (SELECT s.j FROM src s) "
                 "SELECT get_json_object(c.j,{}) AS hit FROM c")
-    literal = _analyze(template.format("'$.k'"))
-    sql = template.format("CONCAT('$.','k')")
-    folded = _analyze(sql)
-    assert folded["unknowns"] == literal["unknowns"] == []
-    [left] = [row for row in literal["uses"] if row["kind"] == "EXTRACT"]
-    [right] = [row for row in folded["uses"] if row["kind"] == "EXTRACT"]
-    for field in ("kind", "source", "column", "path", "path_tokens", "position"):
-        assert left[field] == right[field]
-    assert sql[right["position"]["start"]:right["position"]["end"]] == "get_json_object"
-    assert "json_path_position" not in right
+    literal_sql = template.format("'$.k'")
+    literal = _analyze(literal_sql)
+    path_tokens = [{"kind": "key", "value": "k"}]
+    assert literal["unknowns"] == []
+    [use] = [row for row in literal["uses"] if row["kind"] == "EXTRACT"]
+    assert (use["source"], use["column"], use["path"], use["path_tokens"]) == (
+        "src", "j", "$.k", path_tokens,
+    )
+    pos = use["json_path_position"]
+    assert literal_sql[pos["start"]:pos["end"]] == "'$.k'"
+    assert literal["review"]["path_demand_status"] == "OBSERVED"
+    [demand] = literal["review"]["observed_path_demands"]["by_protected_output"]
+    assert (demand["source"], demand["column"], demand["path_tokens"]) == (
+        "src", "j", path_tokens,
+    )
 
-    [root] = [row for row in folded["mappings"] if row["root"]]
-    [read] = root["port_reads"]
-    assert "json_path_position" not in read
-    for result in (literal, folded):
-        assert result["review"]["path_demand_status"] == "OBSERVED"
-        [demand] = result["review"]["observed_path_demands"]["by_protected_output"]
-        assert (demand["source"], demand["column"], demand["path_tokens"]) == (
-            "src", "j", [{"kind": "key", "value": "k"}],
-        )
+    # Spark syntax alone does not prove which CONCAT the session would execute.
+    unresolved = _analyze(template.format("CONCAT('$.','k')"))
+    [issue] = unresolved["unknowns"]
+    assert issue["code"] == "UNSUPPORTED_JSON_PATH"
+    assert not any(row["kind"] == "EXTRACT" for row in unresolved["uses"])
+    [root] = [row for row in unresolved["mappings"] if row["root"]]
+    assert root["kind"] == "UNKNOWN"
+    assert root["inputs"] == [{"source": "src", "column": "j", "path": "$", "path_tokens": []}]
+    assert unresolved["review"]["path_demand_status"] == "ANALYSIS_INCOMPLETE"
+    assert unresolved["review"]["observed_path_demands"]["by_protected_output"] == []
 
 
 def test_runtime_concat_and_opaque_calls_remain_unknown_without_losing_other_facts():

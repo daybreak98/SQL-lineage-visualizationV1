@@ -141,6 +141,8 @@ def test_two_output_detail_contract(monkeypatch):
     from app.main import app
 
     monkeypatch.delenv('SUBFIELD_FACT_CACHE', raising=False)
+    # Starlette State stores dynamic attributes in its backing mapping.
+    monkeypatch.setitem(app.state._state, 'a02_joint_review_enabled', True)
     sql = HIST.replace(' AS hit FROM c', " AS hit, get_json_object(c.x,'$.z') AS alt FROM c")
     digest = sha256(sql.encode()).hexdigest()
     ports = [dict(statement=1, scope='1:2', slot=i) for i in (1, 2)]
@@ -152,14 +154,31 @@ def test_two_output_detail_contract(monkeypatch):
             assert response.status_code == 200
             return response.json()
         original = post(base)
-        assert original['review']['candidate_assessment'] == dict(status='UNKNOWN', reason='PROTECTED_PATH_UNVERIFIED', entries=[])
+        assert original['review']['status'] == 'REVIEW_ONLY'
+        assert original['review']['protected_outputs'] == ports
+        assert not original['review']['unmatched_protected_outputs']
+        assert not original['review']['observed_path_demands']['by_protected_output']
+        unresolved = dict(status='UNKNOWN', reason='PROTECTED_PATH_UNVERIFIED', entries=[])
+        assert original['review']['candidate_assessment'] == dict(unresolved, entries=[
+            dict(source='src', column='j', key='a', status='UNKNOWN', reason='SELECTED_CARRIER_NOT_CLOSED'),
+        ])
         assert 'static_extraction_evidence' not in original['review']
-        assert post(dict(base, include_two_step_evidence=True)) == original
+
+        # A two-step request does not use the joint selected-root lane, and
+        # still cannot attach single-output evidence to two output ports.
+        without_joint = deepcopy(original)
+        without_joint['review']['candidate_assessment'] = unresolved
+        assert post(dict(base, include_two_step_evidence=True)) == without_joint
+        with monkeypatch.context() as config:
+            config.setitem(app.state._state, 'a02_joint_review_enabled', False)
+            assert post(base) == without_joint
         for port, second, alias in [(ports[1], 'z', 'alt'), (ports[0], 'b', 'hit')]:
             single = dict(base, protected_outputs=[port]); detail = dict(single, include_two_step_evidence=True)
             data = post(detail); block = data['review'].pop('static_extraction_evidence')
             assert block['status'] == 'REVIEW_ONLY' and block['rowset_verified'] is False and block['pruning_authorized'] is False
             assert data['review']['path_demand_status'] == 'ANALYSIS_INCOMPLETE'
+            assert data['review']['candidate_assessment'] == unresolved
+            assert not data['review']['observed_path_demands']['by_protected_output']
             assert data == post(single)
             assert block['protected_output'] == dict(port, snapshot='local:'+digest, sql_sha256=digest)
             assert data['coverage']['sql_sha256'] == digest and data['coverage']['dialect'] == 'spark'
