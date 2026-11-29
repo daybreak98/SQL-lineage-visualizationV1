@@ -668,8 +668,9 @@ class _Walker:
             p.alias_or_name for p in relation.expression.selects if not p.is_star
         ])
 
-    def _spark_order_all(self, scope, ref, mode):
+    def _spark_order_all(self, scope, ref, mode, *, evidence=None):
         query, name = scope.expression, ref.name
+        evidence = ref if evidence is None else evidence
         folded = _name(name)
         reason = "order_control"
         # The sort lives inside this query. A column alias applied to the
@@ -679,7 +680,7 @@ class _Walker:
         exact_output = any(spelling == name for _, spelling in outputs)
         for index, _ in outputs:
             self.select(scope, index, mode=mode if exact_output and len(outputs) == 1 else "gap",
-                        evidence=ref, reason=reason)
+                        evidence=evidence, reason=reason)
         if exact_output:
             return
 
@@ -693,7 +694,7 @@ class _Walker:
         exact_input = simple_select and any(self._sort_input_has_exact_name(src, name) for src in inputs)
         for src in inputs:
             chosen = exact_input and not outputs and len(inputs) == 1
-            self.relation(src, folded, (), mode if chosen else "gap", ref, reason)
+            self.relation(src, folded, (), mode if chosen else "gap", evidence, reason)
         if exact_input:
             return
 
@@ -701,7 +702,7 @@ class _Walker:
         # metadata or a case-only match in a session of unknown case mode.
         unknown_output = isinstance(query, exp.SetOperation) and any(p.is_star for p in query.selects)
         self.select(scope, mode="gap" if outputs or inputs or unknown_output else mode,
-                    evidence=ref, reason=reason)
+                    evidence=evidence, reason=reason)
 
     def rows(self, scope, mode="read"):
         if self._active_opaque_input is not None:
@@ -763,10 +764,17 @@ class _Walker:
                         for term in remaining:
                             self.value(term, scope, (), mode, None, reason)
                         continue
-                if (clause == "order" and len(item.expressions) == 1
-                        and item.expressions[0].meta.get("pruning_spark_order_all")):
-                    self._spark_order_all(scope, item.expressions[0].this, mode)
-                    continue
+                if clause == "order" and len(item.expressions) == 1:
+                    sort = item.expressions[0]
+                    if sort.meta.get("pruning_spark_order_all"):
+                        self._spark_order_all(scope, sort.this, mode)
+                        continue
+                    possible = _possible_spark_column(sort.this)
+                    if possible is not None and _name(possible.name) == "all":
+                        # The text interpretation reads nothing. Only the
+                        # identifier interpretation may bind or expand ALL.
+                        self._spark_order_all(scope, possible, "gap", evidence=sort.this)
+                        continue
                 for ordered in item.expressions if clause in {"group", "order", "sort"} else []:
                     value = ordered.this if isinstance(ordered, exp.Ordered) else ordered
                     if isinstance(value, exp.Literal) and value.is_int and int(value.this) > 0:

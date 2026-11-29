@@ -86,7 +86,7 @@ Hive 显式使用 `[*]` 时也一样：后面读到的 `[1]` 可能是展开后�
 
 **Spark 也按实际路径判断，但不套用 Hive 的解释。** Spark 中 `$.obj:leaf` 读的是一个叫 `obj:leaf` 的键，不是 `obj` 下的 `leaf`；检查原表时用 `$["obj:leaf"]`。普通路径不受影响。路径含 SQL 转义而未确认 Spark 会话的转义方式时，不猜键名，只保护两种写法都能确认的那段 JSON；连父路径也无法确认时，保护实际输入的 JSON 列。显式设置可确认键名，但不是其他键可剪的证明。参见 [Spark 原生路径解析](https://github.com/apache/spark/blob/v3.5.5/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/jsonExpressions.scala#L53-L96)。
 
-**Spark SQL 的双引号不是固定的字符串写法。** 当 ANSI 与双引号列名两个开关同时开启，`"payload"` 可以指向一列。未确认会话设置时，系统保留实际可能影响结果的列和 JSON 键，不会把双引号的写法当成固定值而排除某个分支。确定是字符串时，SQL 建议写单引号。参见 [Spark 双引号规则](https://github.com/apache/spark/blob/v3.5.5/sql/catalyst/src/main/scala/org/apache/spark/sql/internal/SQLConf.scala#L2894-L2899)。
+**Spark SQL 的双引号不是固定的字符串写法。** 当 ANSI 与双引号列名两个开关同时开启，`"payload"` 可以指向一列。未确认会话设置时，系统保留实际可能影响结果的列和 JSON 键，不会把双引号的写法当成固定值而排除某个分支。确定是字符串时，SQL 建议写单引号。 `ORDER BY "ALL"` 也有这个区别：如果会话把它当列名且没有真实同名列，可能按全部输出列排序，影响 `LIMIT` 留哪一行；此时只把可能参与排序的 JSON 键标为不确定。参见 [Spark 双引号规则](https://github.com/apache/spark/blob/v3.5.5/sql/catalyst/src/main/scala/org/apache/spark/sql/internal/SQLConf.scala#L2894-L2899)。
 
 **展开列没有出现在最终 SELECT。** 例如：
 
