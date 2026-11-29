@@ -70,6 +70,8 @@ $result.pruning.entries | Select-Object path, status, reason
 
 Hive 和 Spark 的内置 `JSON_TUPLE` 也可返回一段以后再解析的文本。例如，`LATERAL VIEW json_tuple(e.payload, 'city') g AS city_json` 后面用 `get_json_object(g.city_json, '$.province')` 取结果时，可检查 `$.city::json.province`；本例判为不可剪。同名自定义函数不套用这条规则。
 
+Hive 中，`get_json_object(e.payload, '$.groups.id')` 也可能从数组元素中取 `id`。如果后续再解析并取第一个值，这个下标不一定等于原数组下标。路径 `$.groups[0].id` 可能影响最终结果，不能因为原 SQL 没写 `[0]` 就判可剪；没法确定具体对应关系时返回 `UNKNOWN`。
+
 **展开列没有出现在最终 SELECT。** 例如：
 
 ```sql
