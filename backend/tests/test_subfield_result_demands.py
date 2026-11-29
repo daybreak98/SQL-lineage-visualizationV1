@@ -150,3 +150,85 @@ def test_split_element_reparsed_as_json_retains_original_string_path():
     ) FROM db.events""")
     assert keys(result) == {("token_string",)}
     assert keys(result, "gaps") == set()
+
+
+def test_insert_with_keeps_output_and_control_dependencies_across_union_and_join():
+    result = demand("""WITH a AS (
+        SELECT get_json_object(payload, '$.value') AS v,
+               get_json_object(payload, '$.join_key') AS k
+          FROM db.events WHERE get_json_object(payload, '$.filter_key') = 'y'
+      ), u AS (
+        SELECT v, k FROM a UNION ALL SELECT v, k FROM db.other
+      ), counts AS (
+        SELECT v, k, count(*) AS cnt FROM u GROUP BY v, k
+      )
+      INSERT OVERWRITE TABLE db.sink
+      SELECT counts.v, counts.cnt FROM counts LEFT JOIN db.lookup l ON counts.k = l.k""")
+    assert result["complete"]
+    assert keys(result) == {("value",), ("join_key",), ("filter_key",)}
+    assert keys(result, "gaps") == set()
+
+
+def test_insert_outer_and_inner_ctes_have_separate_lexical_scopes():
+    result = demand("""WITH outer_input AS (
+        SELECT get_json_object(payload,'$.value') AS v FROM db.events
+      )
+      INSERT INTO db.sink WITH inner_input AS (SELECT v FROM outer_input)
+      SELECT v FROM inner_input""")
+    assert result["complete"]
+    assert keys(result) == {("value",)}
+    assert keys(result, "gaps") == set()
+
+
+def test_shared_hive_lateral_alias_keeps_value_and_filter_evidence_local():
+    sql = """SELECT tag, get_json_object(item,'$.id'), vendor_udf(id)
+        FROM (
+          SELECT get_json_object(payload,'$.tag') AS tag,
+                 get_json_object(payload,'$.arr') AS arr,
+                 get_json_object(payload,'$.identity') AS id
+          FROM db.events WHERE get_json_object(payload,'$.type') = 'PHOTO'
+            AND get_json_object(payload,'$.arr') <> '[]'
+        ) d LATERAL VIEW EXPLODE(json_split(arr)) d AS item"""
+    result = demand(sql)
+    assert result["complete"]
+    assert keys(result) == {("tag",), ("arr",), ("type",)}
+    assert {("arr",), ("identity",)} <= keys(result, "gaps")
+    assert keys(result, "gaps") - keys(result) == {("identity",)}
+    from app.services.subfield_result_demands import collect_result_demands
+
+    unused = collect_result_demands(parse(sql, read="hive"), "db.events", "unrelated")
+    assert unused["complete"] and not unused["reads"] and not unused["gaps"]
+
+
+def test_struct_field_after_aggregate_is_not_an_unrelated_source():
+    result = demand("""WITH src AS (
+        SELECT generic_clean(get_json_object(payload,'$.a')) AS a FROM db.events
+      )
+      INSERT OVERWRITE TABLE db.sink
+      SELECT s.a FROM (SELECT min(named_struct('a',a)) AS s FROM src) t""")
+    assert result["complete"]
+    assert keys(result) == set()
+    assert keys(result, "gaps") == {("a",)}
+
+
+def test_unbound_qualifier_cannot_prove_carrier_is_unused():
+    result = demand("SELECT get_json_object(missing.payload, '$.x') FROM db.events e")
+    assert result["complete"]
+    assert keys(result) == set()
+    assert keys(result, "gaps") == {()}
+    assert result["gaps"][0]["reason"] == "unresolved_result_column"
+
+
+def test_bound_other_relation_does_not_taint_target():
+    result = demand("""SELECT get_json_object(other.payload, '$.x')
+        FROM db.events e JOIN db.other other ON e.id = other.id""")
+    assert result["complete"]
+    assert keys(result) == keys(result, "gaps") == set()
+
+
+def test_nested_struct_reference_with_an_explicit_relation_taints_only_its_carrier():
+    result = demand("SELECT e.payload.a.b FROM db.events e")
+    assert result["complete"]
+    assert keys(result) == set()
+    assert keys(result, "gaps") == {()}
+    assert result["gaps"][0]["reason"] == "qualified_struct_field"

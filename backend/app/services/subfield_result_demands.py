@@ -37,6 +37,72 @@ def _tokens(node):
     return tuple(out), True
 
 
+def _shared_lateral_aliases(query):
+    """Find generated aliases whose spelling is not used as a qualifier.
+
+    Hive can expose named LATERAL VIEW columns beside a regular relation
+    with the same alias. SQLGlot puts both into one mapping. Renaming only an
+    unreferenced generator alias preserves exposed column names and order.
+    Ordinary duplicate relation aliases and qualified uses stay untouched.
+    """
+    for select in query.find_all(exp.Select):
+        laterals = select.args.get("laterals") or ()
+        if not laterals:
+            continue
+        from_ = select.args.get("from_")
+        sources = ([from_.this] if from_ is not None else []) + [
+            j.this for j in select.args.get("joins") or ()
+        ]
+        source_names = [_name(source.alias_or_name) for source in sources]
+        if len(source_names) != len(set(source_names)):
+            continue
+        used_qualifiers = {
+            _name(part.name)
+            for column in select.find_all(exp.Column)
+            for part in column.parts[:-1]
+        }
+        for lateral in laterals:
+            alias = lateral.args.get("alias")
+            name = _name(lateral.alias)
+            if (lateral.args.get("view") and isinstance(alias, exp.TableAlias)
+                    and alias.columns and name in source_names and name not in used_qualifiers):
+                yield alias
+
+
+def _result_query(statement):
+    query = statement.expression if isinstance(statement, (exp.Insert, exp.Create)) else statement
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    if not isinstance(query, exp.Query):
+        return None
+
+    # Hive/Spark put WITH that precedes INSERT on the write statement, not
+    # on the SELECT/UNION. Keep it in scope without treating the sink as input.
+    outer_with = statement.args.get("with_") if isinstance(statement, (exp.Insert, exp.Create)) else None
+    if outer_with is None and next(_shared_lateral_aliases(query), None) is None:
+        return query
+    query = query.copy()
+    if outer_with is not None:
+        if query.args.get("with_") is not None:
+            # Separate names at the two levels are lexical, not merged.
+            query = exp.select("*").from_(query.subquery("_lineage_insert_input", copy=False), copy=False)
+        query.set("with_", outer_with.copy())
+
+    aliases = list(_shared_lateral_aliases(query))
+    if aliases:
+        used = {_name(node.name) for node in query.find_all(exp.Identifier)}
+        suffix = 0
+        for alias in aliases:
+            while True:
+                name = f"_lineage_lateral_{suffix}"
+                suffix += 1
+                if name not in used:
+                    break
+            alias.set("this", exp.to_identifier(name))
+            used.add(name)
+    return query
+
+
 class _Walker:
     def __init__(self, source, column, schemas):
         self.target, self.column = _name(source), _name(column)
@@ -203,6 +269,48 @@ class _Walker:
             elif slot is None or slot == n or n in explicit:
                 self.value(p, scope, path, mode, evidence, reason)
 
+    def qualified_col(self, node, scope, path, mode, evidence, reason):
+        name, qualifier = _name(node.name), _name(node.table)
+        parts = tuple(_name(part.name) for part in node.parts)
+        visible = []
+        current = scope
+        while current is not None:
+            sources = self.sources(current)
+            visible.append(sources)
+            if qualifier in sources:
+                relation = sources[qualifier]
+                # Multi-part relation references also need to agree on the
+                # physical name's namespace; an alias alone is insufficient.
+                if not node.db or (isinstance(relation, exp.Table)
+                        and _name(relation.db) == _name(node.db)
+                        and (not node.catalog or _name(relation.catalog) == _name(node.catalog))):
+                    self.relation(relation, name, path, mode, evidence or node, reason)
+                    return
+
+            # SQLGlot represents some struct/column field accesses as
+            # Columns with a table component. A known input struct slot can
+            # be traced, but MIN(struct) and other opaque transforms do not
+            # justify claiming a particular input field is definitely read.
+            if len(parts) >= 3 and parts[0] in sources:
+                explicit, carrier = sources[parts[0]], parts[1]
+                carriers = [explicit] if self.can_bind(explicit, carrier) is not False else []
+            else:
+                carrier = parts[0]
+                carriers = [r for r in sources.values() if self.can_bind(r, carrier) is True]
+            if carriers:
+                for relation in carriers:
+                    self.relation(relation, carrier, (), "gap", evidence or node, "qualified_struct_field")
+                return
+            current = (current.parent if current.can_be_correlated
+                       or isinstance(current.expression, exp.Lateral) else None)
+
+        # A required unresolved reference isn't proof that a same-named
+        # input is unused. Don't contaminate unrelated carriers or sources.
+        for sources in visible:
+            for relation in sources.values():
+                if self.can_bind(relation, name) is not False:
+                    self.relation(relation, name, (), "gap", evidence or node, "unresolved_result_column")
+
     def col(self, node, scope, path, mode, evidence, reason, alias_first):
         name, qualifier = _name(node.name), _name(node.table)
         sources = self.sources(scope)
@@ -242,21 +350,19 @@ class _Walker:
                 if isinstance(item, exp.Alias) and _name(item.alias) == name:
                     previous.append(item)
         if qualifier:
-            if qualifier in sources:
-                self.relation(sources[qualifier], name, path, mode, evidence or node, reason)
-                return
-        else:
-            candidates = [s for s in sources.values() if self.can_bind(s, name) is not False]
-            if candidates:
-                explicit = [s for s in candidates if isinstance(s, Scope) and isinstance(s.expression, exp.Lateral)]
-                if explicit and name != self.column and all(
-                    isinstance(s, exp.Table) or s in explicit for s in candidates
-                ):
-                    candidates = explicit
-                for relation in candidates:
-                    self.relation(relation, name, path, mode if len(candidates) == 1 and not alias_collision else "gap",
-                                  evidence or node, reason)
-                return
+            self.qualified_col(node, scope, path, mode, evidence, reason)
+            return
+        candidates = [s for s in sources.values() if self.can_bind(s, name) is not False]
+        if candidates:
+            explicit = [s for s in candidates if isinstance(s, Scope) and isinstance(s.expression, exp.Lateral)]
+            if explicit and name != self.column and all(
+                isinstance(s, exp.Table) or s in explicit for s in candidates
+            ):
+                candidates = explicit
+            for relation in candidates:
+                self.relation(relation, name, path, mode if len(candidates) == 1 and not alias_collision else "gap",
+                              evidence or node, reason)
+            return
         if scope.parent and (scope.can_be_correlated or isinstance(scope.expression, exp.Lateral)):
             self.col(node, scope.parent, path, mode, evidence, reason, False)
 
@@ -418,10 +524,8 @@ def collect_result_demands(statements, source, column, source_schemas=None,
                 bare = None
             walk.definitions.clear()
             current_task = task
-        query = statement.expression if isinstance(statement, (exp.Insert, exp.Create)) else statement
-        while isinstance(query, exp.Subquery):
-            query = query.this
-        if not isinstance(query, exp.Query):
+        query = _result_query(statement)
+        if query is None:
             continue
         root = walk.register(query)
         if root is None:
