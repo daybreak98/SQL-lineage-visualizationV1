@@ -79,3 +79,49 @@ def test_separately_supplied_udf_sql_binds_registered_function_at_the_call_site(
         "CREATE TEMPORARY MACRO extract_id(raw STRING) get_json_object(raw, '$.value.id');"
     ))
     assert verdicts(result) == {("payload", "$.value.id"): "KEEP", ("payload", "$.other"): "PRUNE"}
+
+
+def test_long_pruning_request_bypasses_legacy_lineage_and_preserves_candidate_results():
+    sql = "-- " + "x" * 157_000 + "\nSELECT get_json_object(e.payload, '$.nested.id') FROM events e"
+    with TestClient(app) as client:
+        response = client.post("/api/sql/subfield-lineage", json={
+            "sql": sql,
+            "pruning_targets": [{"source": "events", "column": "payload",
+                                 "paths": ["$.nested.id", "$.unused"]}],
+        })
+    assert response.status_code == 200
+    assert set(response.json()) == {"pruning"}
+    assert verdicts(response.json()["pruning"]) == {
+        ("payload", "$.nested.id"): "KEEP", ("payload", "$.unused"): "PRUNE",
+    }
+
+
+def test_long_non_pruning_request_retains_legacy_limit():
+    sql = "-- " + "x" * (64 * 1024) + "\nSELECT 1"
+    with TestClient(app) as client:
+        response = client.post("/api/sql/subfield-lineage", json={"sql": sql})
+    assert response.status_code == 422
+    assert len(response.content) < 4096
+
+
+def test_pruning_request_has_its_own_finite_sql_limit():
+    with TestClient(app) as client:
+        response = client.post("/api/sql/subfield-lineage", json={
+            "sql": "x" * (512 * 1024 + 1),
+            "pruning_targets": [{"source": "events", "column": "payload", "paths": ["$.id"]}],
+        })
+    assert response.status_code == 422
+    assert len(response.content) < 4096
+
+
+def test_oversized_sql_cannot_silently_drop_requested_legacy_review():
+    from app.middleware.local_delivery import MAX_SQL_CHARS
+
+    sql = "-- " + "x" * MAX_SQL_CHARS + "\nSELECT payload FROM events"
+    target = {"source": "events", "column": "payload", "paths": ["$.id"]}
+    with TestClient(app) as client:
+        for extra in ({"pruning_targets": []},
+                      {"pruning_targets": [target], "protected_outputs": []}):
+            response = client.post("/api/sql/subfield-lineage", json={"sql": sql, **extra})
+            assert response.status_code == 422
+            assert len(response.content) < 4096

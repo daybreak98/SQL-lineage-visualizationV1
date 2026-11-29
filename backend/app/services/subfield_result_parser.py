@@ -75,6 +75,29 @@ def _normalize(sql: str, *, hive_like: bool) -> tuple[str, bool]:
     return _LEXICAL.sub(replace, sql), complete
 
 
+_EXPORTED_TASK = re.compile(
+    r"--[ \t]+#{5,}[ \t]+任务[ \t]+([1-9][0-9]{0,2})/([1-9][0-9]{0,2})"
+    r"[ \t]*\|[ \t]*dagId:[ \t]*([0-9]+)[ \t]+#{5,}[ \t\r]*"
+)
+
+
+def _export_task_starts(sql: str, dialect: Dialect) -> list[int]:
+    if "dagId:" not in sql:
+        return [0]
+    markers = []
+    for span in _LEXICAL.finditer(sql):
+        if span.lastgroup != "comment" or (span.start() and sql[span.start() - 1] != "\n"):
+            continue
+        if match := _EXPORTED_TASK.fullmatch(span.group()):
+            markers.append((span.start(), *map(int, match.groups())))
+    if (not markers or len({dag_id for _, _, _, dag_id in markers}) != len(markers)
+            or any(seq != i or total != len(markers)
+                   for i, (_, seq, total, _) in enumerate(markers, 1))
+            or dialect.tokenize(sql[:markers[0][0]])):
+        return [0]
+    return [item[0] for item in markers]
+
+
 def _statement_slices(sql: str, dialect: Dialect):
     first = None
     for token in dialect.tokenize(sql):
@@ -88,8 +111,50 @@ def _statement_slices(sql: str, dialect: Dialect):
         yield first, len(sql)
 
 
+_VIEW_DDL = re.compile(r"CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?VIEW\b", re.I)
+_PARTITIONED_ON = re.compile(r"\bPARTITIONED\s+ON\s*\(", re.I)
+
+
+def _normalize_view_partitions(text: str, dialect: Dialect) -> str:
+    """Hive metastore VIEW exports spell the column-only clause PARTITIONED ON."""
+    if not _VIEW_DDL.match(text) or not _PARTITIONED_ON.search(text):
+        return text
+    tokens = dialect.tokenize(text)
+    depth = 0
+    for i, token in enumerate(tokens):
+        kind = token.token_type
+        if kind == TokenType.L_PAREN:
+            depth += 1
+        elif kind == TokenType.R_PAREN:
+            depth -= 1
+        if depth:
+            continue
+        if kind == TokenType.ALIAS:
+            break
+        if ((kind, token.text.upper()) != (TokenType.VAR, "PARTITIONED")
+                or [t.token_type for t in tokens[i + 1:i + 3]]
+                != [TokenType.ON, TokenType.L_PAREN]):
+            continue
+        # Accept only a non-empty comma-separated list of column identifiers.
+        # Do not rewrite expressions or syntax in the SELECT body.
+        j = i + 3
+        while j < len(tokens) and tokens[j].token_type in (TokenType.VAR, TokenType.IDENTIFIER):
+            j += 1
+            if j >= len(tokens):
+                break
+            if tokens[j].token_type == TokenType.COMMA:
+                j += 1
+                continue
+            if tokens[j].token_type == TokenType.R_PAREN:
+                on = tokens[i + 1]
+                return text[:on.start] + "BY" + text[on.end + 1:]
+            break
+        return text
+    return text
+
+
 def _parse_at(sql: str, start: int, end: int, dialect: Dialect, lines: list[int]):
-    node = sqlglot.parse_one(sql[start:end], read=dialect)
+    node = sqlglot.parse_one(_normalize_view_partitions(sql[start:end], dialect), read=dialect)
     for part in node.walk():
         meta = part.meta
         if "start" in meta and "end" in meta:
@@ -150,6 +215,19 @@ def _expand_macros(node, macros, dialect):
         return tree.transform(substitute, copy=False)
 
     return expand(node, ()), complete
+
+
+def _normalize_bigint_cast(node, macros, function_bindings):
+    # Both engines register the unqualified BIGINT shorthand as a conversion.
+    # A qualified or explicitly replaced function is not the builtin.
+    if "bigint" in macros or "bigint" in function_bindings:
+        return
+    for call in reversed(list(node.find_all(exp.Anonymous))):
+        if (isinstance(call.this, str) and call.name.lower() == "bigint"
+                and len(call.expressions) == 1 and not isinstance(call.parent, exp.Dot)):
+            cast = exp.Cast(this=call.expressions[0].copy(), to=exp.DataType.build("BIGINT"))
+            cast.meta.update(call.meta)
+            call.replace(cast)
 
 
 def _mark_template_paths(node):
@@ -221,7 +299,7 @@ def parse_result_statements(
     try:
         reader = Dialect.get_or_raise(dialect)
         normalized, complete = _normalize(sql, hive_like=hive_like)
-        slices = list(_statement_slices(normalized, reader))
+        task_starts = _export_task_starts(normalized, reader)
     except (SqlglotError, ValueError):
         return [], False
     lines = [0] + [match.end() for match in re.finditer("\n", sql)]
@@ -230,7 +308,19 @@ def parse_result_statements(
     function_bindings = {}
     complete &= external_complete
     results = []
-    for start, end in slices:
+    slices = []
+    for task, (lo, hi) in enumerate(zip(task_starts, task_starts[1:] + [len(normalized)])):
+        try:
+            slices.extend((task, lo + start, lo + end)
+                          for start, end in _statement_slices(normalized[lo:hi], reader))
+        except (SqlglotError, ValueError):
+            complete = False
+    current_task = 0
+    for task, start, end in slices:
+        if task != current_task:
+            macros = dict(supplied_macros)
+            function_bindings.clear()
+            current_task = task
         statement = normalized[start:end].rstrip()
         try:
             macro = _MACRO.fullmatch(statement) if hive_like else None
@@ -277,7 +367,9 @@ def parse_result_statements(
                     _normalize_tables(node)
                     node, expanded = _expand_macros(node, macros, reader)
                     complete &= expanded
+                    _normalize_bigint_cast(node, macros, function_bindings)
                 complete &= _mark_template_paths(node)
+                node.meta["pruning_export_task"] = task
                 results.append(node)
             else:
                 complete = False

@@ -39,6 +39,10 @@
 
 同一个 `POST /api/sql/subfield-lineage` 会在 `pruning.entries` 逐条返回 `KEEP`（不可剪）、`PRUNE`（可剪）或 `UNKNOWN`（不确定），附原因及可用的 SQL 行号。示例中 `item.id` 和 `country` 不可剪，`debug` 可剪。只追最终返回的列和会改变结果的条件；中间读到但结果未用到的键不会因此被保留。此接口只做判断，不执行 SQL 或删键。
 
+超过 65,536 字符的 SQL 可以只做剪枝：传至少一项 pruning_targets，不要同时请求旧版图谱评审或证据。最多 524,288 字符，仍受 2 MiB 请求体限制，响应只含 pruning。如需检查所有键，在 source_schemas.<表>.json_paths 提供路径清单；没有清单时只能检查本次分析已知的路径，不能承诺覆盖完整 JSON。
+
+可分析 Hive CREATE [OR REPLACE] VIEW … PARTITIONED ON (…) AS SELECT … 导出语句，不丢分区列或 SQL 行号；同一份归档包含多个任务时，按完整的任务编号和 dagId 分开分析，再合并对同一键的影响。缺 UDF 实现时，只有通过该函数才能影响结果的路径返回 UNKNOWN；同一路径如有独立的最终值或过滤证据，仍返回 KEEP。
+
 不传 `paths` 时，会检查该列在 `source_schemas.<表名>.json_paths.<JSON列名>` 提供的键，以及 SQL 中识别出的键。没有提供键清单时，`inventory_complete: false` 表示只能列出 SQL 里知道的键。若有 UDF 的 SQL 实现，可在 `udf_sql` 里传 `CREATE TEMPORARY MACRO` 定义；分析会从调用处绑定实际输入。只有函数名、没有实现时，可能受影响的键仍为不确定。
 
 前端使用同源 `POST /api/sql/subfield-lineage` 静态分析 SQL。Vite 可通过 `BACKEND_PROXY_TARGET` 配置开发代理（默认 `http://localhost:8000`）。

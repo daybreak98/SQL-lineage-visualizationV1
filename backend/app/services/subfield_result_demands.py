@@ -2,6 +2,7 @@
 from collections.abc import Mapping
 
 from sqlglot import exp
+from sqlglot.errors import OptimizeError, SqlglotError
 from sqlglot.jsonpath import parse as parse_path
 from sqlglot.optimizer.scope import Scope, build_scope
 
@@ -15,22 +16,25 @@ def _table(t):
 
 
 def _tokens(node):
+    """Return the modeled path prefix and whether the entire path is modeled."""
     if isinstance(node, exp.Literal) and node.is_string:
         try:
             node = parse_path(node.this)
-        except ValueError:
-            return None
+        except (SqlglotError, ValueError):
+            return (), False
     if not isinstance(node, exp.JSONPath) or not node.expressions or not isinstance(node.expressions[0], exp.JSONPathRoot):
-        return None
+        return (), False
     out = []
     for p in node.expressions[1:]:
         if isinstance(p, exp.JSONPathKey) and isinstance(p.this, str):
             out.append(("key", p.this))
         elif isinstance(p, exp.JSONPathSubscript) and type(p.this) is int and p.this >= 0:
             out.append(("index", p.this))
+        elif isinstance(p, exp.JSONPathSubscript) and isinstance(p.this, exp.JSONPathWildcard):
+            out.append(("any_element", None))
         else:
-            return None
-    return tuple(out)
+            return tuple(out), False
+    return tuple(out), True
 
 
 class _Walker:
@@ -51,6 +55,7 @@ class _Walker:
         self.scopes, self.definitions, self.links = {}, {}, {}
         self.rows_seen, self.values_seen, self.slots_seen, self.binding = set(), set(), set(), set()
         self.found = False
+        self.selected, self.uncertain_scopes = {}, set()
 
     def note(self, path, node, reason, gap=False):
         line = next((n.meta["line"] for n in node.walk() if n.meta.get("line")), None) if node is not None else None
@@ -60,18 +65,31 @@ class _Walker:
             evidence.append(row)
 
     def register(self, query):
-        root = build_scope(query)
+        try:
+            root = build_scope(query)
+        except OptimizeError:
+            return None
         if root:
             for scope in root.traverse():
                 self.scopes[id(scope.expression)] = scope
-                for _, source in scope.selected_sources.values():
+                try:
+                    selected = scope.selected_sources
+                except OptimizeError:
+                    # Duplicate relation aliases cannot bind a column safely.
+                    # Defer the gap until this scope affects an actual result.
+                    self.uncertain_scopes.add(id(scope))
+                    continue
+                self.selected[id(scope)] = selected
+                for _, source in selected.values():
                     if isinstance(source, exp.Table) and _table(source) in self.definitions:
                         self.links[id(source)] = self.definitions[_table(source)]
         return root
 
     def sources(self, scope):
+        if id(scope) in self.uncertain_scopes:
+            return {}
         relations = dict(scope.lateral_sources)
-        relations.update({k: s for k, (_, s) in scope.selected_sources.items()})
+        relations.update({k: s for k, (_, s) in self.selected[id(scope)].items()})
         return {_name(k): self.links.get(id(s), s) for k, s in relations.items()}
 
     def target_match(self, table):
@@ -128,7 +146,9 @@ class _Walker:
             return
         self.slots_seen.add(key)
         query = scope.expression
-        self.rows(scope)
+        self.rows(scope, mode)
+        if id(scope) in self.uncertain_scopes:
+            return
         branches = self.branches(scope)
         if branches:
             if isinstance(slot, str):
@@ -244,11 +264,15 @@ class _Walker:
     def json_tuple(call):
         return isinstance(call, exp.Anonymous) and call.name.lower() == "json_tuple"
 
-    def rows(self, scope):
-        if id(scope) in self.rows_seen:
+    def rows(self, scope, mode="read"):
+        key = id(scope), mode
+        if key in self.rows_seen:
             return
-        self.rows_seen.add(id(scope))
+        self.rows_seen.add(key)
         query = scope.expression
+        if id(scope) in self.uncertain_scopes:
+            self.note((), query, "ambiguous_relation_scope", True)
+            return
         if isinstance(query, exp.Lateral):
             if not self.json_tuple(query.this):
                 self.value(query.this, scope, (), "opaque", None, "lateral_row_control")
@@ -258,16 +282,16 @@ class _Walker:
             return
         for relation in self.sources(scope).values():
             if isinstance(relation, Scope):
-                self.rows(relation)
+                self.rows(relation, mode)
             elif self.target_match(relation):
                 if self.target_match(relation) == 1:
                     self.found = True
                 else:
                     self.note((), relation, "unqualified_source", True)
         for branch in self.branches(scope):
-            self.rows(branch)
+            self.rows(branch, mode)
         if query.args.get("distinct") or isinstance(query, (exp.Except, exp.Intersect)):
-            self.select(scope, reason="distinct_control")
+            self.select(scope, mode=mode, reason="distinct_control")
         group = query.args.get("group")
         if group is not None and group.args.get("all"):
             for index, projection in enumerate(query.selects):
@@ -277,7 +301,7 @@ class _Walker:
                 if projection.is_star:
                     self.select(scope, mode="gap", reason="group_all_control")
                 else:
-                    self.select(scope, index, mode="gap" if value.find(exp.AggFunc) else "read",
+                    self.select(scope, index, mode="gap" if value.find(exp.AggFunc) else mode,
                                 reason="group_all_control")
         for clause in ("where", "group", "having", "qualify", "order", "sort", "cluster",
                        "distribute", "connect", "match", "limit", "offset"):
@@ -287,31 +311,38 @@ class _Walker:
                 for ordered in item.expressions if clause in {"group", "order", "sort"} else []:
                     value = ordered.this if isinstance(ordered, exp.Ordered) else ordered
                     if isinstance(value, exp.Literal) and value.is_int and int(value.this) > 0:
-                        self.select(scope, int(value.this) - 1, reason=reason)
+                        self.select(scope, int(value.this) - 1, mode=mode, reason=reason)
                     elif isinstance(query, exp.SetOperation):
                         if isinstance(value, exp.Column) and not value.table:
-                            self.select(scope, _name(value.name), reason=reason)
+                            self.select(scope, _name(value.name), mode=mode, reason=reason)
                         else:
                             self.select(scope, mode="gap", reason=reason)
-                self.value(item, scope, (), "read", None, reason,
+                self.value(item, scope, (), mode, None, reason,
                            alias_first=clause in {"group", "having", "qualify", "order", "sort", "cluster", "distribute"})
         for join in query.args.get("joins") or []:
-            self.value(join.args.get("on"), scope, (), "read", None, "join_control")
+            self.value(join.args.get("on"), scope, (), mode, None, "join_control")
             for key in join.args.get("using") or []:
                 for relation in self.sources(scope).values():
-                    self.relation(relation, _name(key.name), (), "read", key, "join_control")
+                    self.relation(relation, _name(key.name), (), mode, key, "join_control")
             if str(join.args.get("method") or "").upper() == "NATURAL":
                 for relation in self.sources(scope).values():
                     self.relation(relation, None, (), "gap", join, "unsupported_natural_join")
 
     def extract(self, value, field, scope, path, mode, evidence, reason, alias_first=False, key_literal=False):
-        tokens = ((("key", field.this),) if isinstance(field, exp.Literal) and field.is_string else None) if key_literal else _tokens(field)
-        if tokens is not None:
-            mode = "read" if mode == "opaque" and tokens and not path else mode
+        if key_literal:
+            tokens, exact = (((("key", field.this),), True)
+                             if isinstance(field, exp.Literal) and field.is_string else ((), False))
+        else:
+            tokens, exact = _tokens(field)
+        if exact and path and any(kind == "any_element" for kind, _ in tokens):
+            # A wildcard can aggregate matches into a new JSON result. An
+            # index into that result is not an index into the input array.
+            self.value(value, scope, tokens, "gap", evidence, "wildcard_result_shape", alias_first)
+        elif exact:
             self.value(value, scope, tokens + path, mode, evidence, reason, alias_first)
         else:
-            self.value(value, scope, (), "gap", evidence, "dynamic_json_key", alias_first)
-            self.value(field, scope, (), "read", None, "dynamic_json_key", alias_first)
+            self.value(value, scope, tokens, "gap", evidence, "dynamic_json_key", alias_first)
+            self.value(field, scope, (), mode, None, "dynamic_json_key", alias_first)
 
     def value(self, node, scope, path, mode, evidence, reason, alias_first=False):
         if node is None:
@@ -326,8 +357,14 @@ class _Walker:
             self.col(node, scope, path, mode, evidence, reason, alias_first)
         elif isinstance(node, (exp.JSONExtract, exp.JSONExtractScalar)):
             self.extract(node.this, node.expression, scope, path, mode, evidence or node, reason, alias_first)
+        elif isinstance(node, (exp.FromJson, exp.JSONFormat, exp.ParseJSON)):
+            # SQL serialization can validate, normalize, omit, and reorder
+            # fields. Do not push an output path through as an input path or
+            # turn uncertainty into a whole-subtree definite read.
+            for child in node.iter_expressions():
+                self.value(child, scope, (), "gap", evidence or node, "json_conversion", alias_first)
         elif isinstance(node, exp.Exists) and id(node.this) in self.scopes:
-            self.rows(self.scopes[id(node.this)])
+            self.rows(self.scopes[id(node.this)], mode)
         elif isinstance(node, (exp.Query, exp.Subquery)):
             query = node.this if isinstance(node, exp.Subquery) else node
             if id(query) in self.scopes:
@@ -335,9 +372,9 @@ class _Walker:
         elif isinstance(node, exp.Case):
             # CASE preserves the value of the chosen branch; its predicates
             # still affect which branch supplies that value.
-            self.value(node.this, scope, (), "read", evidence, reason, alias_first)
+            self.value(node.this, scope, (), mode, evidence, reason, alias_first)
             for branch in node.args.get("ifs") or ():
-                self.value(branch.this, scope, (), "read", evidence, reason, alias_first)
+                self.value(branch.this, scope, (), mode, evidence, reason, alias_first)
                 self.value(branch.args.get("true"), scope, path, mode, evidence, reason, alias_first)
             self.value(node.args.get("default"), scope, path, mode, evidence, reason, alias_first)
         elif isinstance(node, exp.Window):
@@ -348,6 +385,15 @@ class _Walker:
                 for definition in scope.expression.args.get("windows") or ():
                     if _name(definition.this.name) == alias:
                         self.value(definition, scope, (), mode, evidence, reason, alias_first)
+        elif (isinstance(node, exp.Bracket)
+              and isinstance(node.this, (exp.Split, exp.RegexpSplit))
+              and len(node.expressions) == 1
+              and isinstance(node.expressions[0], exp.Literal) and node.expressions[0].is_int):
+            # A later JSON parse reads the selected string, not a field of the
+            # original JSON object. Preserve the source string dependency.
+            # The input and separator of an indexed SQL split are value
+            # dependencies, not a JSON subfield selected by this index.
+            self.value(node.this, scope, (), mode, evidence, reason, alias_first)
         elif isinstance(node, exp.Dot) and isinstance(node.expression, exp.Anonymous):
             self.value(node.expression, scope, path, mode, evidence, reason, alias_first)
         else:
@@ -363,7 +409,15 @@ def collect_result_demands(statements, source, column, source_schemas=None,
     walk = _Walker(source, column, source_schemas)
     roots = []
     bare = None
+    current_task = 0
     for statement in statements:
+        task = statement.meta.get("pruning_export_task", 0)
+        if task != current_task:
+            if bare is not None:
+                roots.append(bare)
+                bare = None
+            walk.definitions.clear()
+            current_task = task
         query = statement.expression if isinstance(statement, (exp.Insert, exp.Create)) else statement
         while isinstance(query, exp.Subquery):
             query = query.this

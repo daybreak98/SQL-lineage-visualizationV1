@@ -109,3 +109,65 @@ def test_external_udf_only_accepts_scalar_macro_definitions():
     )
     assert len(nodes) == 1
     assert not complete
+
+
+@pytest.mark.parametrize("dialect", ["hive", "spark"])
+def test_partitioned_view_export_keeps_column_names_and_query_coordinates(dialect):
+    sql = """CREATE OR REPLACE VIEW db.v (
+  key_name COMMENT 'PARTITIONED ON (literal)', p_date COMMENT 'partition'
+)
+PARTITIONED ON (p_date)
+AS SELECT get_json_object(e.payload, '$.needed') AS internal_name,
+          e.p_date FROM db.events e;"""
+    nodes, complete = parse_result_statements(sql, dialect)
+    assert complete and len(nodes) == 1
+    view = nodes[0]
+    assert isinstance(view, exp.Create) and view.kind == "VIEW"
+    assert [column.name for column in view.this.expressions] == ["key_name", "p_date"]
+    assert view.find(exp.PartitionedByProperty).this.expressions[0].name == "p_date"
+    read = view.expression.find(exp.JSONExtractScalar)
+    assert read.this.this.meta["line"] == 5
+    assert read.this.this.meta["start"] == sql.index("payload")
+
+
+def test_invalid_partitioned_view_does_not_certify_a_negative():
+    nodes, complete = parse_result_statements(
+        "CREATE VIEW db.v PARTITIONED ON (get_json_object(p,'$.unknown')) "
+        "AS SELECT p FROM db.src;", "hive"
+    )
+    assert not complete
+    assert nodes == []
+
+
+def test_numeric_cast_shorthand_is_typed_only_without_a_shadowing_binding():
+    sql = ("SELECT bigint(get_json_object(e.payload, '$.score')), "
+           "vendor.bigint(get_json_object(e.payload, '$.other')) FROM db.events e;")
+    nodes, complete = parse_result_statements(sql, "hive")
+    assert complete
+    assert isinstance(nodes[0].selects[0], exp.Cast)
+    assert isinstance(nodes[0].selects[1], exp.Dot)
+    shadowed, complete = parse_result_statements(
+        "CREATE TEMPORARY FUNCTION bigint AS 'custom.Code'; " + sql, "hive")
+    assert complete
+    assert isinstance(shadowed[0].selects[0], exp.Anonymous)
+
+
+def test_complete_export_keeps_task_boundaries_without_semicolons():
+    sql = """-- 平台归档
+-- ########## 任务 1/2 | dagId: 101 ##########
+CREATE TEMPORARY MACRO lookup(raw STRING) get_json_object(raw, '$.first');
+SELECT lookup(e.payload) FROM db.events e
+-- ########## 任务 2/2 | dagId: 102 ##########
+SELECT lookup(e.payload) FROM db.events e"""
+    nodes, complete = parse_result_statements(sql, "hive")
+    assert complete and len(nodes) == 2
+    assert isinstance(nodes[0].selects[0], exp.JSONExtractScalar)
+    assert isinstance(nodes[1].selects[0], exp.Anonymous)
+    assert nodes[1].find(exp.Column).this.meta["line"] == 6
+
+
+def test_markers_inside_a_sql_string_do_not_split_tasks():
+    sql = """SELECT '-- ########## 任务 1/2 | dagId: 101 ##########
+-- ########## 任务 2/2 | dagId: 102 ##########' AS value"""
+    nodes, complete = parse_result_statements(sql, "hive")
+    assert complete and len(nodes) == 1

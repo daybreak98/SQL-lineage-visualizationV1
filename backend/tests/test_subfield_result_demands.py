@@ -17,7 +17,7 @@ def keys(result, kind="reads"):
     ("SELECT get_json_object(get_json_object(payload, '$.a'), '$.b[0]') FROM db.events", {("a","b",0)}, set()),
     ("WITH q AS (SELECT payload FROM db.events) SELECT * FROM q", {()}, set()),
     ("SELECT 1 FROM db.events WHERE get_json_object(payload, '$.filter') = 'y'", {("filter",)}, set()),
-    ("SELECT vendor_udf(get_json_object(payload, '$.obj')), get_json_object(payload, '$.yes') FROM db.events", {("yes",), ("obj",)}, set()),
+    ("SELECT vendor_udf(get_json_object(payload, '$.obj')), get_json_object(payload, '$.yes') FROM db.events", {("yes",)}, {("obj",)}),
     ("SELECT get_json_object(get_json_object(payload, '$.likely'), k) FROM db.events", set(), {("likely",)}),
     ("WITH q AS (SELECT get_json_object(payload, '$.a') AS id FROM db.events UNION ALL SELECT get_json_object(payload, '$.wrong') AS x FROM other.events) SELECT id FROM q", {("a",)}, set()),
     ("CREATE VIEW db.output AS SELECT z FROM (SELECT *, get_json_object(payload, '$.z') AS z FROM db.events) t", {("z",)}, set()),
@@ -102,3 +102,51 @@ def test_preceding_projection_alias_demand_keeps_or_localizes_the_path():
 def test_group_by_all_demands_nonaggregate_projections():
     result = demand("SELECT n FROM (SELECT get_json_object(payload, '$.a') AS grp, count(*) AS n FROM db.events GROUP BY ALL) t")
     assert keys(result) == {("a",)}
+
+def test_duplicate_relation_alias_does_not_hide_other_result_branches():
+    result = demand("""
+        INSERT INTO db.first SELECT get_json_object(payload, '$.id') FROM db.events;
+        INSERT INTO db.second SELECT get_json_object(a.payload, '$.ambiguous')
+        FROM db.events a JOIN db.other a ON 1 = 1
+    """)
+    assert ("id",) in keys(result)
+    assert () in keys(result, "gaps")
+    assert any(row["reason"] == "ambiguous_relation_scope" for row in result["gaps"])
+
+
+def test_duplicate_relation_alias_in_dead_cte_does_not_taint_final_output():
+    result = demand("""
+        WITH dead AS (
+            SELECT a.payload FROM db.events a JOIN db.other a ON 1 = 1
+        ) SELECT get_json_object(payload, '$.id') FROM db.events
+    """)
+    assert keys(result) == {("id",)}
+    assert not result["gaps"]
+
+@pytest.mark.parametrize("expression", [
+    "opaque(EXISTS(SELECT 1 FROM db.events WHERE get_json_object(payload, '$.id') = 'x'))",
+    "opaque((SELECT 1 FROM db.events WHERE get_json_object(payload, '$.id') = 'x'))",
+])
+def test_opaque_function_does_not_promote_subquery_row_controls(expression):
+    result = demand("SELECT " + expression)
+    assert not keys(result)
+    assert keys(result, "gaps") == {("id",)}
+
+
+def test_split_index_and_typed_cast_preserve_known_dependencies():
+    result = demand("""
+        SELECT split(get_json_object(payload, '$.segments'), ',')[4],
+               CAST(get_json_object(payload, '$.numeric') AS BIGINT),
+               default.bigint(get_json_object(payload, '$.unverified'))
+        FROM db.events
+    """)
+    assert keys(result) == {("segments",), ("numeric",)}
+    assert keys(result, "gaps") == {("unverified",)}
+
+
+def test_split_element_reparsed_as_json_retains_original_string_path():
+    result = demand("""SELECT get_json_object(
+        split(get_json_object(payload, '$.token_string'), '|')[4], '$.mix'
+    ) FROM db.events""")
+    assert keys(result) == {("token_string",)}
+    assert keys(result, "gaps") == set()

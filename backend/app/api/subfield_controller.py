@@ -13,6 +13,7 @@ from app.api.subfield_fact_cache import FactCacheRoute, fact_key, read_facts, pr
 from app.api.composition_controller import CompositionRequest, compose_lineage
 
 router = APIRouter(route_class=FactCacheRoute)
+MAX_PRUNING_SQL_CHARS = 512 * 1024
 
 
 class SourceSchema(BaseModel):
@@ -47,7 +48,9 @@ class PruningTarget(BaseModel):
 
 class SubfieldRequest(BaseModel):
     mode: Literal["analyze"] = "analyze"
-    sql: str = Field(min_length=1, max_length=MAX_SQL_CHARS)
+    sql: str = Field(min_length=1, max_length=MAX_PRUNING_SQL_CHARS, description=(
+        "SQL over 64 Ki characters requires pruning_targets and returns only pruning results."
+    ))
     dialect: Literal["hive", "spark"] = "spark"
     source_schemas: dict[str, SourceSchema] | None = None
     template_render_context: SkipValidation[dict | None] = None
@@ -57,6 +60,21 @@ class SubfieldRequest(BaseModel):
     candidate_keys: list[CandidateKeys] | None = Field(default=None, max_length=25)
     pruning_targets: list[PruningTarget] | None = Field(default=None, max_length=25)
     udf_sql: str | None = Field(default=None, max_length=MAX_SQL_CHARS)
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_sql_budget(cls, value):
+        if isinstance(value, dict) and value.get("mode", "analyze") == "analyze":
+            sql = value.get("sql")
+            limit = MAX_SQL_CHARS if value.get("pruning_targets") is None else MAX_PRUNING_SQL_CHARS
+            if isinstance(sql, str) and len(sql) > limit:
+                # Preserve the field error without echoing hundreds of KiB of SQL or the request body.
+                raise HTTPException(status_code=422, detail=[{
+                    "loc": ["body", "SubfieldRequest", "sql"], "type": "string_too_long",
+                    "msg": f"String should have at most {limit} characters",
+                    "ctx": {"max_length": limit},
+                }])
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -107,6 +125,19 @@ def _joint_review_request(request, http_request):
             and ports[0].slot != ports[1].slot)
 
 
+def _pruning_result(request: SubfieldRequest, schemas: dict, uses: list) -> dict:
+    from app.services.subfield_pruning import assess_pruning
+
+    inventories = {
+        name: schema.json_paths for name, schema in (request.source_schemas or {}).items()
+        if schema.json_paths is not None
+    }
+    return assess_pruning(
+        request.sql, request.dialect, [target.model_dump() for target in request.pruning_targets or []],
+        schemas, inventories, uses, udf_sql=request.udf_sql,
+    )
+
+
 @router.post("/sql/subfield-lineage")
 def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http_request: Request = None) -> dict:
     if isinstance(request, CompositionRequest):
@@ -117,6 +148,18 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
     schemas = {relation: schema.model_dump(exclude={"json_paths", "select_star_order"}
                                            if schema.select_star_order is None else {"json_paths"})
                for relation, schema in (request.source_schemas or {}).items()}
+    # The legacy mention-level analyzer keeps its existing admission budget.
+    if len(request.sql) > MAX_SQL_CHARS:
+        if (not request.pruning_targets or request.protected_outputs is not None
+                or request.candidate_keys is not None or request.include_two_step_evidence
+                or request.function_binding_receipt_id is not None
+                or request.template_render_context is not None):
+            raise HTTPException(status_code=422, detail={
+                "code": "LONG_SQL_PRUNING_ONLY",
+                "message": "长 SQL 只支持亚字段剪枝请求，并且至少需要一个待检查的 JSON 列。",
+            })
+        return {"pruning": _pruning_result(request, schemas, [])}
+
     reviewing = request.protected_outputs is not None or request.candidate_keys is not None
     scope_enabled = (request.dialect == "spark" and http_request is not None
                      and getattr(http_request.app.state, "etl_write_scope_enabled", False) is True)
@@ -254,12 +297,5 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
         result = {**result, "template_render_receipt": template_render_receipt(
             request.template_render_context, request.sql, request.dialect, result, trusted_task_id=task_id)}
     if request.pruning_targets is not None:
-        from app.services.subfield_pruning import assess_pruning
-
-        result = {**result, "pruning": assess_pruning(
-            request.sql, request.dialect, [target.model_dump() for target in request.pruning_targets],
-            schemas, {name: schema.json_paths for name, schema in (request.source_schemas or {}).items()
-                      if schema.json_paths is not None}, result.get("uses") or [],
-            udf_sql=request.udf_sql,
-        )}
+        result = {**result, "pruning": _pruning_result(request, schemas, result.get("uses") or [])}
     return result
