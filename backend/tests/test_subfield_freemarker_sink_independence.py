@@ -71,3 +71,11 @@ def test_unknown_execution_scope_or_nonterminal_sink_does_not_certify_negative(p
     sql = _write(prefix=prefix, suffix=suffix)
     assert not parse_result_statements(sql, "spark")[1]
     assert _decisions(sql)["$.unused"] == "UNKNOWN"
+
+
+def test_target_replacement_predicate_does_not_certify_negative():
+    sql = _write().replace("INSERT OVERWRITE", "INSERT INTO").replace(
+        "} SELECT", "} REPLACE WHERE id < 3 SELECT", 1,
+    )
+    assert not parse_result_statements(sql, "spark")[1]
+    assert _decisions(sql)["$.unused"] == "UNKNOWN"

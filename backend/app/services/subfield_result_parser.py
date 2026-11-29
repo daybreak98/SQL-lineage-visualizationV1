@@ -567,6 +567,11 @@ def _write_routing_is_independent(following):
 
 def _unbound_freemarker_sink_is_independent(statement, suffix):
     """Prove only relation-name non-overlap, never a physical write target."""
+    # Extra write clauses (e.g. Spark REPLACE WHERE or RETURNING) can
+    # read the unknown target even without an explicit FROM reference.
+    if any(value for key, value in statement.args.items()
+           if key not in {"this", "expression", "with_", "overwrite"}):
+        return False
     # Inspect the entire INSERT, including any attached WITH, subqueries and
     # all branches. Include even CTE references in the conservative check.
     if (statement.find(exp.UDTF) is not None
