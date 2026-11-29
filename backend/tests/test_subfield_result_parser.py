@@ -214,20 +214,20 @@ def test_static_drop_of_partition_before_same_target_write_is_maintenance_only()
         assert not complete, sql
 
 
-def test_local_freemarker_constant_is_closed_but_catalog_lookup_recovers_only_positive_evidence():
+def test_local_freemarker_constant_is_closed_but_catalog_lookup_may_overlap_reads():
     sql = r"""-- export
 <#assign
     out_name = '${ db[ \'analytics\' ] }.result'  <#-- output table -->
 >
 SET spark.executor.cores=3;
 INSERT OVERWRITE TABLE ${ out_name } PARTITION (p_date='{{ds}}', product)
-SELECT get_json_object(e.payload, '$.used'), e.product FROM db.events e;
+SELECT get_json_object(e.payload, '$.used'), e.product FROM db.result e;
 """
     nodes, complete = parse_result_statements(sql, "spark")
     assert not complete and len(nodes) == 1
     assert nodes[0].meta["pruning_unbound_sink"] is True
     assert nodes[0].expression.find(exp.Column).this.meta["line"] == 7
-    assert [table.name for table in nodes[0].expression.find_all(exp.Table)] == ["events"]
+    assert [table.name for table in nodes[0].expression.find_all(exp.Table)] == ["result"]
 
     literal = sql.replace(r"${ db[ \'analytics\' ] }.result", "analytics.result")
     nodes, complete = parse_result_statements(literal, "spark")
@@ -235,8 +235,8 @@ SELECT get_json_object(e.payload, '$.used'), e.product FROM db.events e;
     assert not nodes[0].meta.get("pruning_unbound_sink")
 
     for unsafe in (
-        sql.replace("FROM db.events e", "FROM ${ out_name } e"),
-        literal.replace("FROM db.events e", "FROM "+chr(96)+"${out_name?keep_before_last('.')}"
+        sql.replace("FROM db.result e", "FROM ${ out_name } e"),
+        literal.replace("FROM db.result e", "FROM "+chr(96)+"${out_name?keep_before_last('.')}"
                         +chr(96)+".events e"),
         sql + "SELECT * FROM db.other",
         sql.replace("}.result'", "}.result' + env"),

@@ -12,6 +12,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.dialects import Dialect
 from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.tokens import TokenType
 
 
@@ -137,41 +138,54 @@ def _blank(source: str) -> str:
     return "".join(char if char in "\r\n" else " " for char in source)
 
 
-def _normalize_freemarker_sink(sql: str, reader: Dialect) -> tuple[str, int | None, str | None]:
+# Alternate/legacy template delimiters are not part of the supported
+# sink-only grammar. SQL quoting is not a barrier to the template engine.
+_FM_OTHER_CONTROL = re.compile(r"\$\{|#\{|</?[#@]|\[/?[#@]|\[=|\{%|\{#")
+_FM_DATE_PARAMETER = re.compile(r"'\{\{\s*(?:ds_nodash|ds)\s*\}\}'")
+
+
+@dataclass(frozen=True)
+class _FreeMarkerSink:
+    offset: int
+    suffix: str
+    literal: str | None
+
+
+def _normalize_freemarker_sink(sql: str, reader: Dialect) -> tuple[str, _FreeMarkerSink | None]:
     """Recognize one sink-only identifier; do not infer its physical table."""
     if "<#assign" not in sql:
-        return sql, None, None
+        return sql, None
     assignments = [m for m in _FM_LEXICAL.finditer(sql) if m.lastgroup == "fm_assignment"]
     if len(assignments) != 1:
-        return sql, None, None
+        return sql, None
     assignment = assignments[0]
     value = re.sub(r"\\(['\\])", r"\1", assignment["value"])
     db = _DB_TEMPLATE.match(value)
     literal_suffix = db and re.fullmatch(rf"\.{_WORD}", value[db.end():])
     if not literal_suffix and not _QUALIFIED_IDENTIFIER.fullmatch(value):
-        return sql, None, None
+        return sql, None
     masked = sql[:assignment.start()] + _blank(assignment.group()) + sql[assignment.end():]
     use = re.compile(r"\$\{\s*" + re.escape(assignment["name"]) + r"\s*\}")
     matches = list(use.finditer(masked))
     if len(matches) != 1:
-        return sql, None, None
+        return sql, None
     target = matches[0]
     seen_target = False
     for span in _LEXICAL.finditer(masked):
         if span.lastgroup == "template" and span.group().startswith("$" + "{"):
             if span.span() != target.span():
-                return sql, None, None
+                return sql, None
             seen_target = True
         elif span.lastgroup == "quoted" and "$" + "{" in span.group():
             # A second binding can hide inside a quoted relation or predicate.
-            return sql, None, None
+            return sql, None
     if not seen_target or re.search(
         r"</?[#@]", _LEXICAL.sub(lambda m: _blank(m.group()) if m.lastgroup in {"comment", "quoted"}
                                 else m.group(), masked)
     ):
-        return sql, None, None
+        return sql, None
     if target.start() < assignment.end():
-        return sql, None, None
+        return sql, None
     prefix = []
     for token in reader.tokenize(masked[:target.start()]):
         if token.token_type == TokenType.SEMICOLON:
@@ -179,13 +193,28 @@ def _normalize_freemarker_sink(sql: str, reader: Dialect) -> tuple[str, int | No
         else:
             prefix.append(token.text.upper())
     if tuple(prefix) not in _FM_SINK_PREFIXES:
-        return sql, None, None
+        return sql, None
+    if literal_suffix:
+        # FreeMarker evaluates directives/interpolations even in SQL strings
+        # and comments. Ignore only the proven assignment and its single use.
+        outside = masked[:target.start()] + masked[target.end():]
+        if _FM_OTHER_CONTROL.search(outside):
+            return sql, None
+        # Quoted scalar parameters such as '{{ ds_nodash }}' cannot select a
+        # relation here. Jinja interpolation elsewhere is not sink-only.
+        if any("{{" in span.group() and not (
+                    span.lastgroup == "quoted" and _FM_DATE_PARAMETER.fullmatch(span.group()))
+               for span in _LEXICAL.finditer(outside)):
+            return sql, None
     # Keep input coordinates. The marker is never visible as a source scan.
     reference = target.group()
     if "\n" in reference or "\r" in reference:
-        return sql, None, None
+        return sql, None
     return (masked[:target.start()] + "_ft" + " " * (len(reference) - 3) + masked[target.end():],
-            target.start(), None if literal_suffix else value)
+            _FreeMarkerSink(
+                target.start(), literal_suffix[0][1:] if literal_suffix else value.rsplit(".", 1)[-1],
+                None if literal_suffix else value,
+            ))
 
 
 def _normalize(sql: str, *, hive_like: bool) -> tuple[str, bool]:
@@ -536,6 +565,53 @@ def _write_routing_is_independent(following):
     return True
 
 
+def _unbound_freemarker_sink_is_independent(statement, suffix):
+    """Prove only relation-name non-overlap, never a physical write target."""
+    # Inspect the entire INSERT, including any attached WITH, subqueries and
+    # all branches. Include even CTE references in the conservative check.
+    if (statement.find(exp.UDTF) is not None
+            or any(node.args.get("recursive") for node in statement.find_all(exp.With))
+            or any(node.args.get("into") for node in statement.find_all(exp.Query))):
+        return False
+    for clause in statement.find_all(exp.From, exp.Join):
+        relation = clause.this
+        if not (isinstance(relation, exp.Table)
+                or (isinstance(relation, exp.Subquery) and isinstance(relation.this, exp.Query))):
+            return False
+    target = _insert_table(statement)
+    if any(value for key, value in target.args.items() if key not in {"this", "partition"}):
+        return False
+    for read in statement.find_all(exp.Table):
+        if read is target:
+            continue
+        parts = read.parts
+        if (not 1 <= len(parts) <= 3
+                or any(not isinstance(part, exp.Identifier) or not _FORMAL_NAME.fullmatch(part.name)
+                       for part in parts)
+                or any(value for key, value in read.args.items()
+                       if key not in {"this", "db", "catalog", "alias"})
+                # Spark provider.`path` can read a file instead of a table.
+                or (len(parts) == 2 and parts[-1].quoted)
+                or parts[-1].name.casefold() in {suffix.casefold(), "_ft"}):
+            return False
+
+    scopes = traverse_scope(statement)
+    if not scopes:
+        return False
+    for scope in scopes:
+        names = [name.casefold() for name in scope.selected_sources]
+        if len(names) != len(set(names)) or "" in names:
+            return False
+        visible = set(names)
+        outer = scope
+        while outer.can_be_correlated and outer.parent is not None:
+            outer = outer.parent
+            visible.update(name.casefold() for name in outer.selected_sources)
+        if any(column.table and column.table.casefold() not in visible for column in scope.columns):
+            return False
+    return True
+
+
 def parse_result_statements(
     sql: str, dialect: str, *, udf_sql: str | None = None
 ) -> tuple[list[exp.Expression], bool]:
@@ -548,9 +624,7 @@ def parse_result_statements(
     hive_like = dialect.lower() in {"hive", "spark", "spark2", "databricks"}
     try:
         reader = Dialect.get_or_raise(dialect)
-        sql_input, sink_offset, bound_sink = (
-            _normalize_freemarker_sink(sql, reader) if hive_like else (sql, None, None)
-        )
+        sql_input, fm_sink = _normalize_freemarker_sink(sql, reader) if hive_like else (sql, None)
         normalized, complete = _normalize(sql_input, hive_like=hive_like)
         task_starts = _export_task_starts(normalized, reader)
     except (SqlglotError, ValueError):
@@ -571,12 +645,21 @@ def parse_result_statements(
         except (SqlglotError, ValueError):
             complete = False
     current_task = 0
-    for task, start, end in slices:
+    unbound_sink_is_terminal = False
+    unbound_sink_has_closed_prelude = True
+    for index, (task, start, end) in enumerate(slices):
         if task != current_task:
             macros = dict(supplied_macros)
             function_bindings.clear()
             current_task = task
         statement = normalized[start:end].rstrip()
+        if fm_sink is not None and fm_sink.literal is None and end <= fm_sink.offset:
+            setting = _SET.fullmatch(statement)
+            # Other accepted setup can change relation/function bindings. Do
+            # not use it to close an unknown write's execution scope.
+            unbound_sink_has_closed_prelude &= bool(
+                setting and _operational_setting(setting, dialect.lower())
+            )
         try:
             macro = _MACRO.fullmatch(statement) if hive_like else None
             if macro:
@@ -631,19 +714,17 @@ def parse_result_statements(
                     _normalize_bigint_cast(node, macros, function_bindings)
                 complete &= _mark_template_paths(node)
                 node.meta["pruning_export_task"] = task
-                if sink_offset is not None and start <= sink_offset < end:
-                    table = node.this
-                    if isinstance(table, exp.Schema):
-                        table = table.this
-                    # Only a single INSERT sink can be independent of its
-                    # unknown name. FROM and other binding sites are never replaced.
-                    if (isinstance(node, exp.Insert) and isinstance(table, exp.Table)
-                            and table.name == "_ft" and not table.db):
+                if fm_sink is not None and start <= fm_sink.offset < end:
+                    table = _insert_table(node)
+                    # Verify that the marker occupies the actual sink binding.
+                    if (table is not None and table.name == "_ft" and not table.db and not table.catalog
+                            and table.this.meta.get("start") == fm_sink.offset):
                         node.meta["pruning_freemarker_sink"] = True
-                        if bound_sink is None:
+                        if fm_sink.literal is None:
                             node.meta["pruning_unbound_sink"] = True
+                            unbound_sink_is_terminal = index == len(slices) - 1
                         else:
-                            literal_table = exp.to_table(bound_sink)
+                            literal_table = exp.to_table(fm_sink.literal)
                             for part in ("this", "db", "catalog"):
                                 table.set(part, literal_table.args.get(part))
                 results.append(node)
@@ -651,9 +732,15 @@ def parse_result_statements(
                 complete = False
         except (SqlglotError, RecursionError):
             complete = False
-    if sink_offset is not None:
-        complete &= (bound_sink is not None and len(results) == 1
-                     and results[0].meta.get("pruning_freemarker_sink") is True)
+    if fm_sink is not None:
+        complete &= (len(results) == 1 and results[0].meta.get("pruning_freemarker_sink") is True)
+        if complete and fm_sink.literal is None:
+            try:
+                complete = (len(task_starts) == 1 and unbound_sink_is_terminal
+                            and unbound_sink_has_closed_prelude
+                            and _unbound_freemarker_sink_is_independent(results[0], fm_sink.suffix))
+            except (SqlglotError, RecursionError):
+                complete = False
     for task, first, drop in pending_drops:
         following = [node for node in results[first:] if node.meta["pruning_export_task"] == task]
         complete &= _partition_maintenance_is_independent(drop, following)
