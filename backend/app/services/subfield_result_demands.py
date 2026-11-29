@@ -25,6 +25,7 @@ JSON_REPARSE = ("parse", "json")
 _READ_WITHOUT_TEXT_PROOF = "read_without_text_proof"
 _GAP_WITHOUT_TEXT_PROOF = "gap_without_text_proof"
 _ROOT_NULL_TEST = "root_null_test"
+JSON_TUPLE_ESCAPE_GAP = "spark_json_tuple_key_escape"
 
 
 def _without_text_proof(mode):
@@ -394,15 +395,26 @@ class _Walker:
             return
         if isinstance(query, exp.Lateral):
             call = query.this
-            if not self.json_tuple(call):
+            keys = call.meta.get("pruning_json_tuple_keys") if self.native_json_tuple(call) else None
+            if keys is None:
                 self.value(call, scope, (), "opaque", evidence, reason)
                 return
             args = call.expressions
-            for n, field in enumerate(args[1:]):
-                if slot is not None and slot != n and slot != (self.names(scope) + [None] * len(args))[n]:
+            names = self.names(scope)
+            for n, (field, possible_keys) in enumerate(zip(args[1:], keys)):
+                if slot not in (None, n, names[n] if n < len(names) else None):
                     continue
-                self.extract(args[0], field, scope, path, mode, evidence or call, reason, key_literal=True,
-                             json_text_result=call.meta.get("pruning_json_tuple_text_extraction", False))
+                if possible_keys is None:
+                    self.extract(args[0], field, scope, path, mode, evidence or call, reason, key_literal=True,
+                                 json_text_result=True, native_path_gap=((), "dynamic_json_key"))
+                    continue
+                single = len(possible_keys) == 1
+                gap_mode = (_GAP_WITHOUT_TEXT_PROOF if mode in {_READ_WITHOUT_TEXT_PROOF, _GAP_WITHOUT_TEXT_PROOF}
+                            else "gap")
+                for key in possible_keys:
+                    self.extract(args[0], exp.Literal.string(key), scope, path, mode if single else gap_mode,
+                                 evidence or call, reason if single else JSON_TUPLE_ESCAPE_GAP,
+                                 key_literal=True, json_text_result=True)
             return
         if not isinstance(query, exp.Select):
             return
@@ -599,8 +611,8 @@ class _Walker:
                           "ambiguous_correlated_column" if correlated_overlap else reason)
 
     @staticmethod
-    def json_tuple(call):
-        return isinstance(call, exp.Anonymous) and call.name.lower() == "json_tuple"
+    def native_json_tuple(call):
+        return isinstance(call, exp.Anonymous) and call.meta.get("pruning_native_json_tuple") is True
 
     def _fixed_explode_row_control(self, scope, mode):
         lateral = scope.expression
@@ -652,7 +664,7 @@ class _Walker:
             self.note((), query, "ambiguous_relation_scope", True)
             return
         if isinstance(query, exp.Lateral):
-            if not self.json_tuple(query.this) and not self._fixed_explode_row_control(scope, mode):
+            if not self.native_json_tuple(query.this) and not self._fixed_explode_row_control(scope, mode):
                 self.value(query.this, scope, (), "opaque", None, "lateral_row_control")
             return
         if isinstance(query, exp.UDTF):

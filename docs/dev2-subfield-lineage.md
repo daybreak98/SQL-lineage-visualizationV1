@@ -74,7 +74,7 @@ $result.pruning.entries | Select-Object path, status, reason
 
 **同一个 JSON 字符串再次解析。** 例如 `get_json_object(get_json_object(e.payload, '$.nested'), '$.k')`。将 `$.nested::json.k` 直接放入 `pruning_targets[].paths`；`::json` 表示真正的再次解析，不是普通对象的点号。上例的 `$.nested` 与 `$.nested::json.k` 不可剪，无关的 `$.unrelated` 可剪。可能同指一个成员的普通对象路径仍保守，不要手工抹掉 `::json` 来换取可剪结论。
 
-Hive 和 Spark 的内置 `JSON_TUPLE` 也可返回一段以后再解析的文本。例如，`LATERAL VIEW json_tuple(e.payload, 'city') g AS city_json` 后面用 `get_json_object(g.city_json, '$.province')` 取结果时，可检查 `$.city::json.province`；本例判为不可剪。同名自定义函数不套用这条规则。
+Hive 和 Spark 的内置 `JSON_TUPLE` 也可返回一段以后再解析的文本。例如，`LATERAL VIEW json_tuple(e.payload, 'city') g AS city_json` 后面用 `get_json_object(g.city_json, '$.province')` 取结果时，可检查 `$.city::json.province`；本例判为不可剪。已确认的内置函数即使没取到键，也不会让输入行消失；同名自定义函数可能改变行数或输出，要按实际实参判断。Spark 会话转义方式未知时，键名有两种已证解释就分别标为不确定；没有用到的输出列不影响判定。
 
 Hive 中，`get_json_object(e.payload, '$.groups.id')` 也可能从数组元素中取 `id`。如果后续再解析并取第一个值，这个下标不一定等于原数组下标。路径 `$.groups[0].id` 可能影响最终结果，不能因为原 SQL 没写 `[0]` 就判可剪；没法确定具体对应关系时返回 `UNKNOWN`。
 

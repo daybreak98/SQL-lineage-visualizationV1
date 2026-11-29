@@ -22,7 +22,6 @@ def keys(result, kind="reads"):
     ("WITH q AS (SELECT get_json_object(payload, '$.a') AS id FROM db.events UNION ALL SELECT get_json_object(payload, '$.wrong') AS x FROM other.events) SELECT id FROM q", {("a",)}, set()),
     ("CREATE VIEW db.output AS SELECT z FROM (SELECT *, get_json_object(payload, '$.z') AS z FROM db.events) t", {("z",)}, set()),
     ("WITH q AS (SELECT DISTINCT get_json_object(payload, '$.id') AS id, get_json_object(payload, '$.tie') AS tie FROM db.events) SELECT id FROM q", {("id",),("tie",)}, set()),
-    ("SELECT k FROM db.events LATERAL VIEW json_tuple(payload, 'k', 'unused') jt AS k, unused", {("k",)}, set()),
     ("SELECT z FROM (SELECT payload AS z, ROW_NUMBER() OVER (ORDER BY get_json_object(payload, '$.rank')) AS rn FROM db.events) t WHERE rn = 1", {(),("rank",)}, set()),
 ])
 def test_final_path_demands(sql, reads, gaps):
@@ -30,6 +29,18 @@ def test_final_path_demands(sql, reads, gaps):
     assert keys(result) == reads
     assert keys(result, "gaps") == gaps
 
+
+
+def test_native_tuple_final_demands_use_runtime_binding_and_slot_evidence():
+    from app.services.subfield_result_demands import collect_result_demands
+    from app.services.subfield_result_parser import parse_result_statements
+
+    sql = "SELECT k FROM db.events LATERAL VIEW json_tuple(payload, 'k', 'unused') jt AS k, unused"
+    nodes, complete = parse_result_statements(sql, "hive")
+    assert complete
+    result = collect_result_demands(nodes, "db.events", "payload")
+    assert keys(result) == {("k",)}
+    assert keys(result, "gaps") == set()
 
 
 def test_prelude_query_is_not_a_result_sink():

@@ -20,7 +20,8 @@ from sqlglot.parsers.spark import SparkParser
 from sqlglot.tokens import TokenType
 
 from app.services.subfield_hive_path import HIVE_LITERAL_GAP, as_json_path, written_path as hive_written_path
-from app.services.subfield_spark_path import SPARK_LITERAL_GAP, written_path as spark_written_path
+from app.services.subfield_spark_path import SPARK_LITERAL_GAP, literal_text as spark_literal_text
+from app.services.subfield_spark_path import written_path as spark_written_path
 from app.services.subfield_template_relations import mark_table_templates
 
 
@@ -655,18 +656,50 @@ def _mark_json_text_values(node, sql):
             value.meta["pruning_json_text_extraction"] = True
 
 
-def _mark_json_tuple_text_values(node, sql):
+def _written_tuple_keys(field, sql, *, spark, keep_sql_escapes):
+    while isinstance(field, exp.Paren):
+        field = field.this
+    if not isinstance(field, exp.Literal) or not field.is_string:
+        return None
+    start, end = field.meta.get("start"), field.meta.get("end")
+    if start is None or end is None:
+        return None
+    raw = sql[start:end + 1]
+    if any(marker in raw for marker in ("${", "{{", "{%")):
+        return None
+    if spark:
+        key, exact = spark_literal_text(raw, keep_sql_escapes=keep_sql_escapes)
+        if exact:
+            return (key,)
+        if keep_sql_escapes is None:
+            variants = [spark_literal_text(raw, keep_sql_escapes=mode) for mode in (False, True)]
+            if all(known for _, known in variants):
+                return tuple(dict.fromkeys(value for value, _ in variants))
+        return None
+    if raw == "'" + field.this + "'" and not any(c in raw[1:-1] for c in ("'", "\\", "\r", "\n")):
+        return (field.this,)
+    return None
+
+
+def _mark_native_json_tuples(node, sql, *, spark, keep_sql_escapes):
+    if any(w.args.get("udfs") for w in node.find_all(exp.With)):
+        return
     for lateral in node.find_all(exp.Lateral):
         call = lateral.this
-        if not lateral.args.get("view") or type(call) is not exp.Anonymous or call.name.lower() != "json_tuple":
+        if (not lateral.args.get("view") or type(call) is not exp.Anonymous
+                or call.name.lower() != "json_tuple" or not _original_call_is(call, sql, "json_tuple")
+                or len(call.expressions) < 2 or any(arg.is_star for arg in call.expressions)):
             continue
-        start, end = call.meta.get("start"), call.meta.get("end")
+        # The verified builtin emits one row even for absent keys or null JSON.
+        call.meta["pruning_native_json_tuple"] = True
         aliases = lateral.alias_column_names
-        if (start is not None and end is not None and sql[start:end + 1].lower() == "json_tuple"
-                and aliases and len(aliases) == len(call.expressions) - 1
+        if (aliases and len(aliases) == len(call.expressions) - 1
                 and len({name.casefold() for name in aliases}) == len(aliases)):
-            # These generated slots are SQL strings, not nested JSON objects.
-            call.meta["pruning_json_tuple_text_extraction"] = True
+            # A known slot emits SQL text for one literal JSON key, not a path.
+            call.meta["pruning_json_tuple_keys"] = tuple(
+                _written_tuple_keys(field, sql, spark=spark, keep_sql_escapes=keep_sql_escapes)
+                for field in call.expressions[1:]
+            )
 
 
 # Retain only Spark schemas exercised by the bounded non-OUTER row rule.
@@ -1045,9 +1078,9 @@ def parse_result_statements(
                                and "get_json_object" not in macros and "get_json_object" not in function_bindings)
                 if (hive or spark) and native_json:
                     _mark_json_text_values(node, sql)
-                    # A known override of either end cannot prove the text reparse.
-                    if external_complete and "json_tuple" not in macros and "json_tuple" not in function_bindings:
-                        _mark_json_tuple_text_values(node, sql)
+                if ((hive or spark) and external_complete and not unresolved_function_ddl
+                        and "json_tuple" not in macros and "json_tuple" not in function_bindings):
+                    _mark_native_json_tuples(node, sql, spark=spark, keep_sql_escapes=spark_keep_sql_escapes)
                 if spark and complete and not udf_sql and not unresolved_function_ddl and not any(
                     name in macros or name in function_bindings for name in _EXPLODE_ROW_BUILTINS
                 ):

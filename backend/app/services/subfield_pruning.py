@@ -5,7 +5,7 @@ import json
 import re
 
 from app.services.subfield_hive_path import HIVE_LITERAL_GAP
-from app.services.subfield_result_demands import JSON_REPARSE, collect_result_demands
+from app.services.subfield_result_demands import JSON_REPARSE, JSON_TUPLE_ESCAPE_GAP, collect_result_demands
 from app.services.subfield_result_parser import parse_result_statements
 from app.services.subfield_spark_path import SPARK_LITERAL_GAP
 
@@ -238,6 +238,8 @@ def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=
             reason = (f"在原 SQL 第 {line} 行，{name} 的第 {argument} 个实参能追到这条 JSON 路径；"
                       "缺少同版本函数怎样使用该参数的说明，不能确认可剪。")
             return "UNKNOWN", reason, gaps
+        if any(gap.get("reason") == JSON_TUPLE_ESCAPE_GAP for gap in gaps):
+            return "UNKNOWN", "Spark 可能保留或去掉键名里的反斜杠，两种键名都不能确认可剪。", gaps
         for code, engine in ((HIVE_LITERAL_GAP, "Hive"), (SPARK_LITERAL_GAP, "Spark")):
             if any(gap.get("reason") == code for gap in gaps):
                 return "UNKNOWN", f"{engine} 路径有一部分无法精确定位；这段 JSON 仍可能影响结果，不能确认可剪。", gaps
@@ -294,7 +296,9 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
         has_inventory = candidates is not None or _has_inventory(inventories, source, column)
         if candidates is None:
             observed_paths = [*demands["reads"], *(gap for gap in demands["gaps"]
-                                                   if gap.get("reason") in {HIVE_LITERAL_GAP, SPARK_LITERAL_GAP})]
+                                                   if gap.get("reason") in {
+                                                       HIVE_LITERAL_GAP, SPARK_LITERAL_GAP, JSON_TUPLE_ESCAPE_GAP,
+                                                   })]
             candidates = [
                 *_known_paths(inventories, source, column),
                 *(u["path"] for u in uses

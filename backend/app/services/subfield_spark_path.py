@@ -15,9 +15,10 @@ _QUOTED_NAME = re.compile(r"[^'?]+")
 _INDEX = re.compile(r"\[(?:[ \t\f\v]*([0-9]{1,18})|(\*))\]")
 
 
-def written_path(raw, *, keep_sql_escapes=None):
-    if not raw.startswith("'$") or not raw.endswith("'"):
-        return (), False
+def literal_text(raw, *, keep_sql_escapes=None):
+    """Return the known text prefix from one original SQL string token."""
+    if len(raw) < 2 or not raw.startswith("'") or not raw.endswith("'"):
+        return "", False
     body = raw[1:-1]
     if keep_sql_escapes is None:
         # A running Spark session can interpret the same backslash token
@@ -29,7 +30,13 @@ def written_path(raw, *, keep_sql_escapes=None):
     else:
         literal = _DECODED_PREFIX.match(body)
     text = _QUOTE_ESCAPE.sub(r"\1", literal[0]) if keep_sql_escapes is False else literal[0]
-    complete = literal.end() == len(body)
+    return text, literal.end() == len(body)
+
+
+def written_path(raw, *, keep_sql_escapes=None):
+    if not raw.startswith("'$"):
+        return (), False
+    text, complete = literal_text(raw, keep_sql_escapes=keep_sql_escapes)
     pos = 1
     selectors = []
     while pos < len(text):
