@@ -1,5 +1,6 @@
 """Backward demand walk from final result values and row controls."""
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from sqlglot import exp
@@ -40,6 +41,26 @@ class _HiveMemberLookup:
 
 def _hive_lookup_selectors(evidence):
     return evidence.selectors if isinstance(evidence, _HiveMemberLookup) else ()
+
+
+def _opaque_call_site(node):
+    if not isinstance(node, exp.Anonymous) or not isinstance(node.this, (str, exp.Identifier)):
+        return None
+    line = node.meta.get("line")
+    if type(line) is not int or line < 1:
+        return None
+    names = [node.name]
+    if isinstance(node.parent, exp.Dot) and node.parent.expression is node:
+        prefix = node.parent.this
+        if isinstance(prefix, exp.Dot) and isinstance(prefix.expression, exp.Identifier):
+            names.insert(0, prefix.expression.name)
+            prefix = prefix.this
+        if not isinstance(prefix, exp.Identifier):
+            return None
+        names.insert(0, prefix.name)
+    if all(len(name) <= 64 and simple_name(name) for name in names):
+        return ".".join(names), line
+    return None
 
 
 def _name(x):
@@ -202,6 +223,19 @@ class _Walker:
         self.found = False
         self.selected, self.uncertain_scopes = {}, set()
         self.direct_result_scopes = set()
+        # Diagnostic-only state. Never wrap the existing evidence: Hive's
+        # member lookup and reparse checks need the original anchor and tags.
+        self.opaque_inputs = {}
+        self._active_opaque_input = None
+
+    @contextmanager
+    def _at_opaque_input(self, located):
+        previous = self._active_opaque_input
+        self._active_opaque_input = located
+        try:
+            yield
+        finally:
+            self._active_opaque_input = previous
 
     def note(self, path, node, reason, gap=False, *, root_null_test=False):
         direct_hive_lookup = bool(path and path == _hive_lookup_selectors(node))
@@ -298,6 +332,11 @@ class _Walker:
                           else "unqualified_source")
             gap = not exact or mode not in {"read", _READ_WITHOUT_TEXT_PROOF, _ROOT_NULL_TEST}
             self.note(path, evidence, reason, gap, root_null_test=mode == _ROOT_NULL_TEST)
+            site = self._active_opaque_input
+            if exact and mode == "opaque" and path and site is not None:
+                function, line, argument, context = site
+                if context == reason:
+                    self.opaque_inputs.setdefault(path, (function, line, argument))
 
     @staticmethod
     def _is_plain_text_value(node):
@@ -594,6 +633,11 @@ class _Walker:
         return True
 
     def rows(self, scope, mode="read"):
+        if self._active_opaque_input is not None:
+            # Filters, joins, and deduplication can determine which rows
+            # supply the input without passing their own values into it.
+            with self._at_opaque_input(None):
+                return self.rows(scope, mode)
         # A downstream null test does not weaken independent row controls.
         if mode == _ROOT_NULL_TEST:
             mode = "read"
@@ -777,6 +821,13 @@ class _Walker:
               guards=(), infer_guards=False):
         if node is None:
             return
+        if self._active_opaque_input is not None and (
+            mode != "opaque" or not isinstance(node, (
+                exp.Alias, exp.Paren, exp.Column, exp.JSONExtract, exp.JSONExtractScalar, exp.Coalesce,
+            ))
+        ):
+            with self._at_opaque_input(None):
+                return self.value(node, scope, path, mode, evidence, reason, alias_first, guards, infer_guards)
         if mode == _ROOT_NULL_TEST and not isinstance(node, (exp.Column, exp.Alias, exp.Paren)):
             # Only a forwarded column keeps raw SQL nullness. A cast, JSON
             # extraction, or other expression can depend on its actual value.
@@ -870,10 +921,15 @@ class _Walker:
         elif isinstance(node, exp.Dot) and isinstance(node.expression, exp.Anonymous):
             self.value(node.expression, scope, path, mode, evidence, reason, alias_first)
         else:
+            site = _opaque_call_site(node) if mode == "read" else None
             if isinstance(node, (exp.Anonymous, exp.Bracket, exp.Dot)) or path:
                 mode = "opaque" if mode != "gap" else mode
             for child in node.iter_expressions():
-                self.value(child, scope, (), mode, evidence, reason, alias_first)
+                if site and child.arg_key == "expressions" and type(child.index) is int:
+                    with self._at_opaque_input((*site, child.index + 1, reason)):
+                        self.value(child, scope, (), mode, evidence, reason, alias_first)
+                else:
+                    self.value(child, scope, (), mode, evidence, reason, alias_first)
 
 
 def collect_result_demands(statements, source, column, source_schemas=None,
@@ -942,4 +998,5 @@ def collect_result_demands(statements, source, column, source_schemas=None,
                     walk.select(root, mode="gap", reason="unbound_output_slot")
     if not walk.found:
         walk.note((), None, "source_not_bound_in_result", True)
-    return {"reads": walk.reads, "gaps": walk.gaps, "complete": walk.found}
+    return {"reads": walk.reads, "gaps": walk.gaps, "complete": walk.found,
+            "opaque_inputs": walk.opaque_inputs}

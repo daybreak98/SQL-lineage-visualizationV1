@@ -205,6 +205,14 @@ def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=
     gaps = [r for r in demands["gaps"] if _interferes(candidate, r["path"])
             or _crosses_reparse_boundary(candidate, r["path"])]
     if gaps:
+        # A merely overlapping path (parent, shifted index or an uncertain
+        # reparse) does not establish the candidate's actual argument site.
+        site = demands.get("opaque_inputs", {}).get(candidate)
+        if site is not None and any(r["path"] == candidate for r in gaps):
+            name, line, argument = site
+            reason = (f"在原 SQL 第 {line} 行，{name} 的第 {argument} 个实参能追到这条 JSON 路径；"
+                      "缺少同版本函数怎样使用该参数的说明，不能确认可剪。")
+            return "UNKNOWN", reason, gaps
         return "UNKNOWN", "这个路径可能被尚未解析清楚的 SQL 或函数使用，不能确认可剪。", gaps
     if hive:
         projected = [r for r in (*demands["reads"], *demands["gaps"])
