@@ -27,7 +27,15 @@ def test_disabling_the_hive_large_query_admission_check_does_not_add_a_read():
     assert _decisions(sql, "hive") == {"$.used": "KEEP", "$.other": "PRUNE"}
 
 
+def test_hive_nonstrict_mode_only_disables_admission_checks():
+    sql = "SET hive.mapred.mode = nonstrict;\n" + _QUERY
+    assert parse_result_statements(sql, "hive")[1]
+    assert _decisions(sql, "hive") == {"$.used": "KEEP", "$.other": "PRUNE"}
+
+
 @pytest.mark.parametrize(("setting", "dialect"), [
+    ("hive.mapred.mode=strict", "hive"),
+    ("hive.mapred.mode=nonstrict", "spark"),
     (f"{_HIVE_CHECK}=true", "hive"),
     (f"{_HIVE_CHECK}=FALSE", "hive"),
     (f"{_HIVE_CHECK.upper()}=false", "hive"),

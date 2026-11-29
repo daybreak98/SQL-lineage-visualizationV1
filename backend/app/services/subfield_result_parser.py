@@ -143,6 +143,10 @@ def _operational_setting(setting: re.Match, dialect: str) -> bool:
         # Hive 2.x admission check, not an input/read setting (HIVE-18552).
         # Admit only the exact property and literal false in Hive SQL.
         return dialect == "hive" and setting[1] == key and raw_value == "false"
+    if setting[1] == "hive.mapred.mode":
+        # HiveConf.StrictChecks uses this mode to admit/reject a query. The
+        # observed nonstrict setting does not add a JSON input or a new read.
+        return dialect == "hive" and raw_value == "nonstrict"
     if key == "hive.specify.execution.engine.enforce.name":
         return value == ("hive" if dialect == "hive" else "spark")
     if key in {"beacon.hook.schema.consistency.reject.enable", "hive.smart.router.failback.enable"}:
