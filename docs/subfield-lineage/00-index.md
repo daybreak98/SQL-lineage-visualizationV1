@@ -26,14 +26,16 @@
 | `07-llm-roi.md` | 模型介入性价比评估（四个 S 级场景、禁止用模型的场景、红线） |
 | `08-p0-structural-defects.md` | **8 项 P0 结构缺陷**（形状/方言/纯洁度三重错位、逐项实录与行号） |
 | `09-p0-remediation-design.md` | **P0 解决方案**（分层重构、两问题拆分、逐项解法、三阶段工作量） |
+| `11-functional-defects.md` | **19 项功能缺陷**（2 类 500 崩溃、一处路径作废全表、布局提示误拒、多目标缺失、假值、规模与契约） |
 
 ## 阅读顺序
 
 0. **只想看一条 → `P1-read-vs-value-precondition.md`**（为什么所有结论都是 0）
 1. 只看结论 → `04-spec-fit.md` §0
-2. 要派活 → `05-team-plan.md` §1~§2
-3. 要知道为什么改闸门没用 → `01-issue-ledger.md` §4
-4. 要复现 → `02-recheck.md` §2、`03-remaining-issues.md` §1~§5
+2. 要派活 → `05-team-plan.md` §1~§2、`10-compressed-plan.md`
+3. **要修 bug → `11-functional-defects.md` §0 速览 + 末尾修复顺序**
+4. 要知道为什么改闸门没用 → `01-issue-ledger.md` §4
+5. 要复现 → `02-recheck.md` §2、`03-remaining-issues.md` §1~§5
 
 ## 口径约定
 
