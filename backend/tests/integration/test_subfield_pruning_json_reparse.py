@@ -232,3 +232,52 @@ def test_hive_named_root_cannot_read_the_implicit_array_from_an_earlier_segment(
     assert _statuses(_analyze(sql, [candidate, "$.outside"], dialect="hive")) == {
         candidate: "PRUNE", "$.outside": "PRUNE",
     }
+
+
+@pytest.mark.parametrize("tail", ["", ",'$[0].key'"])
+def test_hive_native_object_can_feed_projected_array_after_extraction_to_text(tail):
+    # Hive 3.1.3 accepts encoded as a native object as well as JSON
+    # string text. Its extraction still serializes the object for the
+    # next lookup, so a plain physical path can affect that projection.
+    read = "get_json_object(get_json_object(e.payload,'$.encoded'),'$.groups.id')"
+    if tail:
+        read = f"get_json_object({read}{tail})"
+    sql = f"SELECT {read} FROM db.events e"
+    plain = "$.encoded.groups[0].id"
+    typed = "$.encoded::json.groups[0].id"
+    siblings = ["$.encoded.groups[0].peer", "$.encoded::json.groups[0].peer", "$.outside"]
+    paths = [plain, typed, *siblings]
+    hive = _analyze(sql, paths, dialect="hive")
+    assert _statuses(hive) == {plain: "UNKNOWN", typed: "UNKNOWN", **dict.fromkeys(siblings, "PRUNE")}
+    assert hive[plain]["evidence"] == hive[typed]["evidence"]
+    assert _statuses(_analyze(sql, paths, dialect="spark")) == dict.fromkeys(paths, "PRUNE")
+
+
+def test_hive_mixed_representation_alignment_cannot_cross_a_different_physical_prefix():
+    wrapped = "get_json_object(e.payload,'$.wrappers[1]')"
+    decoded = f"get_json_object({wrapped},'$.encoded')"
+    projected = f"get_json_object({decoded},'$.groups.id')"
+    sql = f"SELECT get_json_object({projected},'$[1].key') FROM db.events e"
+    possible = [
+        "$.wrappers[1].encoded.groups[0].id",
+        "$.wrappers[1]::json.encoded.groups[0].id",
+        "$.wrappers[1].encoded::json.groups[0].id",
+        "$.wrappers[1].encoded.groups[0]",
+    ]
+    unrelated = [
+        "$.wrappers[0].encoded.groups[0].id",
+        "$.wrappers[0]::json.encoded.groups[0].id",
+        "$.wrappers[1]::json.other.groups[0].id",
+        "$.wrappers[1].encoded.groups[0].peer",
+        "$.outside",
+    ]
+    assert _statuses(_analyze(sql, [*possible, *unrelated], dialect="hive")) == {
+        **dict.fromkeys(possible, "UNKNOWN"), **dict.fromkeys(unrelated, "PRUNE"),
+    }
+
+
+def test_hive_ordinary_candidate_preserves_the_named_root_array_exclusion():
+    projection = "get_json_object(get_json_object(e.payload,'$.encoded'),'$.groups.id')"
+    sql = f"SELECT get_json_object({projection},'$.key') FROM db.events e"
+    paths = ["$.encoded.groups[0].id", "$.encoded::json.groups[0].id", "$.outside"]
+    assert _statuses(_analyze(sql, paths, dialect="hive")) == dict.fromkeys(paths, "PRUNE")

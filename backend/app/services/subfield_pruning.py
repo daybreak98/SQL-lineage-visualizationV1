@@ -131,12 +131,26 @@ def _overlaps_hive_projection(candidate, read):
     observed = read["path"]
     if JSON_REPARSE not in observed:
         return read.get("hive_member_lookup", False) and _overlaps_hive_member_projection(candidate, observed)
-    for (physical, _), (carrier, next_kind) in zip(_reparse_segments(candidate), _reparse_segments(observed)):
+    candidate_boundaries = (i for i, component in enumerate(candidate) if component == JSON_REPARSE)
+    physical_start = 0
+    physical_end = next(candidate_boundaries, len(candidate))
+    for carrier, next_kind in _reparse_segments(observed):
+        physical = candidate[physical_start:physical_end]
         if _overlaps_hive_member_projection(physical, carrier, reparsed_first_kind=next_kind):
             return True
-        # A later parse can be compared only if both paths reached it
-        # through the same complete typed prefix, including prior indices.
-        if physical != carrier:
+        # Advance only across identical selectors in this representation.
+        # An explicit candidate parse must align; an ordinary candidate may
+        # continue into the same native object after Hive serializes its value.
+        if next_kind is None or physical[:len(carrier)] != carrier:
+            break
+        physical_start += len(carrier)
+        if physical_start == physical_end:
+            if physical_end == len(candidate):
+                break
+            physical_start += 1
+            physical_end = next(candidate_boundaries, len(candidate))
+        elif not physical_start:
+            # Do not skip an initial parse without a matched physical prefix.
             break
     return False
 
