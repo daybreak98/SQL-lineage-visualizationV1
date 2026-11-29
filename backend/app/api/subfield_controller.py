@@ -18,6 +18,7 @@ class SourceSchema(BaseModel):
     complete: bool = False
     version: str = ""
     evidence: str = ""
+    select_star_order: dict | None = None
 
 
 class ProtectedOutput(BaseModel):
@@ -78,10 +79,13 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
 
     from app.services.subfield import SourceSchemaConflict, analyze_subfields
 
-    schemas = {relation: schema.model_dump()
+    schemas = {relation: schema.model_dump(exclude={"select_star_order"} if schema.select_star_order is None else None)
                for relation, schema in (request.source_schemas or {}).items()}
     reviewing = request.protected_outputs is not None or request.candidate_keys is not None
-    key = fact_key(http_request, request.sql, request.dialect, schemas, analyze_subfields)
+    lexical_protection = bool(request.protected_outputs) and any("select_star_order" in s for s in schemas.values())
+    # A legacy selector addresses lexical slots. Never reuse a warmed
+    # unselected response whose root slots may have an expanded layout.
+    key = None if lexical_protection else fact_key(http_request, request.sql, request.dialect, schemas, analyze_subfields)
     result = read_facts(key)
     write_scope = local_reads = None
     retained = result.pop("_two_step_v1", None) if result is not None else None
@@ -101,6 +105,8 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
 
                     local_reads = SelectedRootReads(request.protected_outputs)
                     hooks = {"observe_bound_query": local_reads.observe}
+            if lexical_protection:
+                hooks["allow_root_ordered_star"] = False
             result = analyze_subfields(request.sql, request.dialect, schemas, **hooks)
         except SourceSchemaConflict as exc:
             raise HTTPException(status_code=422, detail={

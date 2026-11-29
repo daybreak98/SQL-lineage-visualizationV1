@@ -316,7 +316,7 @@ def macro_definition(sql, tokens, end, terminated, index, cache):
 
 
 class Analysis:
-    def __init__(self, sql, dialect, source_schemas):
+    def __init__(self, sql, dialect, source_schemas, *, allow_root_ordered_star=True):
         self.sql = sql
         self.dialect = dialect
         self.uses = []
@@ -354,6 +354,9 @@ class Analysis:
         self.expanding_macros = set()
         self.json_builtin_overridden = False
         self.declarations, self.ignored_schemas = binding_declarations(source_schemas, dialect)
+        self.ordered_star_receipts = {name: source_schemas[name].get("select_star_order")
+                                      for name in self.declarations}
+        self.allow_root_ordered_star = allow_root_ordered_star
         self.applied_schemas = {}
 
     def evidence(self, node):
@@ -633,6 +636,14 @@ class Analysis:
         generator_output = self.generator_outputs.get((self.scope_ids[src], name))
         if generator_output is not None:
             self.on_column_binding(node, scope, clause, generator_output)
+            return value
+        ordered = self.ordered_derived_ports.get(src, {}).get(name)
+        if ordered is not None:
+            binding = {"kind": "DECLARED_ORDERED_PROJECTION", "producer": ordered}
+            position = self.evidence(node)["position"]
+            if position:
+                self.ordered_star_references[id(node)] = {**binding, "column_position": position}
+            self.on_column_binding(node, scope, clause, binding)
             return value
         names = [item.alias_or_name.lower() for item in src.expression.selects]
         if names.count(name) == 1:
@@ -991,7 +1002,10 @@ class Analysis:
                     self.use(origin, role, clause, "EXTRACT", node, binding_status=reason)
                 else:
                     binding = self.named_json_read_binding(node, base_node, scope)
-                    self.use(origin, role, clause, "EXTRACT", node, **({"named_source_binding": binding} if binding else {}))
+                    ordered = self.ordered_star_references.get(id(base_node))
+                    extra = {"named_source_binding": binding} if binding else (
+                        {"ordered_star_binding": ordered} if ordered else {})
+                    self.use(origin, role, clause, "EXTRACT", node, **extra)
             return Value((origin,), body.slots, "EXTRACT", origin, body.generator_ports, body.source_binding_status)
         if isinstance(node, exp.If):
             branches = [read(node.this, "CONDITION")]
@@ -1279,8 +1293,124 @@ class Analysis:
                 "predicate": predicate.sql(dialect=self.dialect),
             })
 
+    def select_declared_ordered_star(self, scope, outputs, scope_id, root):
+        """Register real projection slots under an explicit same-version order."""
+        q, parent = scope.expression, scope.parent
+        if (not self.collect_join_sites or scope.outer_columns
+                or not 2 <= len(q.selects) <= 64
+                or not only_projection_args(q, {"expressions", "from_"})
+                or len(scope.selected_sources) != 1):
+            return None
+        if root:
+            if not scope.is_root or len(self.scope_ids) != 1:
+                return None
+        else:
+            if (len(self.scope_ids) != 2 or not scope.is_derived_table or parent not in self.scope_ids
+                    or not parent.is_root or len(parent.selected_sources) != 1
+                    or not only_projection_args(parent.expression, {"expressions", "from_"})
+                    or any(i.is_star for i in parent.expression.selects)):
+                return None
+            outer_from = parent.expression.args.get("from_")
+            ref = outer_from.this if type(outer_from) is exp.From else None
+            selected_q, derived = next(iter(parent.selected_sources.values()))
+            if (type(ref) is not exp.Subquery or ref.this is not q or ref.alias_column_names or not ref.alias
+                    or not only_projection_args(ref, {"this", "alias"}) or selected_q is not q or derived is not scope):
+                return None
+        base_from = q.args.get("from_")
+        table = base_from.this if type(base_from) is exp.From else None
+        alias, (decl, resolved) = next(iter(scope.selected_sources.items()))
+        if (type(table) is not exp.Table or table is not decl or table is not resolved
+                or table.alias_column_names or not only_projection_args(table, {"this", "db", "catalog", "alias"})
+                or not table.parts or not all(self.identifier_anchor(p, p.name) for p in table.parts)):
+            return None
+        source = ".".join(p.name for p in table.parts)
+        receipt = self.ordered_star_receipts.get(source)
+        declaration = self.declarations.get(source)
+        if (not declaration or type(receipt) is not dict
+                or set(receipt) != {"profile", "version", "column_count", "members"}
+                or receipt["profile"] != "SPARK_VISIBLE_INPUT_ORDER"
+                or receipt["version"] != declaration[1]["version"]):
+            return None
+        items = receipt["members"]
+        count = receipt["column_count"]
+        if type(items) is not list or type(count) is not int or not 1 <= count == len(items) <= 64:
+            return None
+        names = []
+        for i, entry in enumerate(items, 1):
+            if (type(entry) is not dict or set(entry) != {"name", "source_ordinal"}
+                    or type(entry["source_ordinal"]) is not int or entry["source_ordinal"] != i
+                    or not isinstance(entry["name"], str) or not re.fullmatch(r"[A-Za-z_]\w*", entry["name"], re.ASCII)):
+                return None
+            names.append(entry["name"])
+        labels = {n.lower() for n in names}
+        if len(labels) != len(names) or labels != declaration[0]:
+            return None
+        exact = set(names)
+        plan = []
+        saw_star = False
+        for item in q.selects:
+            if item.is_star:
+                star = item if type(item) is exp.Star else item.this
+                if (saw_star or type(star) is not exp.Star or not only_projection_args(star, set())
+                        or (item is not star and (type(item) is not exp.Column or item.table != alias
+                            or not only_projection_args(item, {"this", "table"})
+                            or not self.identifier_anchor(item.args.get("table"), alias)))):
+                    return None
+                p = self.evidence(star)["position"]
+                if not p or self.sql[p["start"]:p["end"]] != "*":
+                    return None
+                saw_star = True
+                plan.extend((n, star, True) for n in names)
+            else:
+                raw = item.this if type(item) is exp.Alias else item
+                label = item.alias_or_name
+                column = raw
+                if root and type(item) is exp.Alias and type(raw) in (exp.JSONExtract, exp.JSONExtractScalar):
+                    if (not self.is_unqualified_builtin(raw, "get_json_object")
+                            or not only_projection_args(raw, {"this", "expression"})
+                            or path_tokens(raw.expression) is None
+                            or not raw.expression.meta.get("json_path_position")):
+                        return None
+                    column = raw.this
+                token = item.args.get("alias") if type(item) is exp.Alias else column.this
+                if (type(column) is not exp.Column or not only_projection_args(column, {"this", "table"})
+                        or (column.table != alias and not (root and not column.table))
+                        or column.name not in exact or label.lower() in labels
+                        or self.column_candidates(column, scope, outputs) != [alias]
+                        or not self.identifier_anchor(column.this, column.name)
+                        or (column.table and not self.identifier_anchor(column.args.get("table"), alias))
+                        or not self.identifier_anchor(token, label)):
+                    return None
+                labels.add(label.lower())
+                plan.append((label, item, False))
+        if not saw_star:
+            return None
+        self.declared_columns(table)
+        slots = {}
+        ports = {} if root else self.ordered_derived_ports.setdefault(scope, {})
+        for slot, (name, item, generated) in enumerate(plan, 1):
+            if generated:
+                origin = Origin(source, name)
+                value = Value((origin,), kind="WHOLE_RAW", exact=origin)
+            else:
+                value = self.expression(item, scope, outputs, "VALUE", "SELECT")
+            slots[name.lower()] = value
+            ports[name.lower()] = {"statement": self.statement, "scope": scope_id, "slot": slot}
+            self.mapping(scope_id, root, None, slot, name, item, value, projection_site=True)
+            if root:
+                self.active.update(value.slots)
+            if generated:
+                self.mappings[-1]["declared_star_member"] = {
+                    "source": source, "version": receipt["version"], "catalog_verified": False}
+        return slots
+
     def select(self, scope, outputs, scope_id, root, target, *, anonymous_root_label=None):
         node = scope.expression
+        if (target is None and (not root or self.allow_root_ordered_star)
+                and any(self.ordered_star_receipts.values()) and any(i.is_star for i in node.selects)):
+            ordered = self.select_declared_ordered_star(scope, outputs, scope_id, root)
+            if ordered is not None:
+                return ordered
         slots = {}
         projections = {}
         ranks = {}
@@ -2212,6 +2342,8 @@ class Analysis:
         self.union_readable_slots = set()
         self.union_occurrence_producers = {}
         self.direct_json_relations = {}
+        self.ordered_derived_ports = {}
+        self.ordered_star_references = {}
         self.union_projection_aliases = {}
         self.union_relays = {}
         self.cte_slots = {}
@@ -2300,11 +2432,11 @@ class Analysis:
 
 
 def analyze_subfields(sql: str, dialect: str = "spark", source_schemas: Mapping | None = None, *,
-                      observe_bound_query=None, observe_statement=None) -> dict:
+                      observe_bound_query=None, observe_statement=None, allow_root_ordered_star=True) -> dict:
     """Return SQL-level facts; complete caller declarations can rule out source columns."""
     if dialect not in {"spark", "hive"}:
         raise ValueError("dialect must be 'spark' or 'hive'")
-    analysis = Analysis(sql, dialect, source_schemas)
+    analysis = Analysis(sql, dialect, source_schemas, allow_root_ordered_star=allow_root_ordered_star)
     if observe_bound_query is not None:
         analysis.on_query = lambda event: observe_bound_query(analysis, event)
     if observe_statement is not None:
