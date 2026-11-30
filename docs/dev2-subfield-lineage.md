@@ -42,9 +42,25 @@ $result.pruning.entries | Select-Object path, status, reason
 .\.venv\Scripts\python.exe -m app.subfield_batch .\tasks.sql --dialect spark --port 8000 --output .\tasks-lineage.json
 ```
 
-可选 `--source-schemas .\source-schemas.json`：文件内容是 API 的 `source_schemas` 对象本身。导出须为 UTF-8、最多 8 MiB；只在 `-- ##### 任务 N/M | dagId: 123 #####` 构成完整有效的任务序列时切分。每个任务原样带上自己的 SET、JAR、宏和查询，顺序调用本机普通血缘接口。单个任务仍受 65,536 字符限制，超限就在结果里标 `SQL_TOO_LONG`；不会按分号拆查询，也不会改用只返回剪枝结果的长 SQL 请求。
+可选 `--source-schemas .\source-schemas.json`：文件内容是 API 的 `source_schemas` 对象本身。导出须为 UTF-8、最多 8 MiB；只在 `-- ##### 任务 N/M | dagId: 123 #####` 构成完整有效的任务序列时切分。每个任务原样带上自己的 SET、JAR、宏和查询，顺序调用本机普通血缘接口。单个任务默认受 65,536 字符限制。加 `--allow-long-reads` 后，可将不超过 524,288 字符的长任务原样送入普通血缘接口；短任务仍发原请求。超出所选上限会标 `SQL_TOO_LONG`，不会按分号拆任务，也不会改用只返回剪枝结果的请求。
 
 每个任务报告保留任务号、可识别的 `dag_id` 和原文件起始位置。`analysis` 是服务原样回包；其中行号是任务内行号，**原文件行号 = `start_line` + 任务内行号 − 1**。受支持的转义与分析限制仍以各任务的 `coverage`、`analysis_status` 和未决项为准。退出码 2 表示至少一项未完整解析或请求失败；其他任务的已得结果仍保留。成功回包或切分数量不是识别准召。
+
+**单列 CSV 行封装**：确认导出文件使用单列 CSV 行封装（可混有原样行）时，给上面的命令加 `--row-csv`。只还原能逐行重新编码成原文的外层引号和 CSV 转义；原样行、换行、SQL 语句不变。遇到不能确定的引号行会报原文件行号，不提交分析。报告保留文件原始 SHA、送检 SQL 的 SHA 和还原过的原文件行号；行号不变，字符偏移以送检 SQL 为准。普通 SQL 不开这个选项。
+
+### 单个超长任务：保留整份 SQL 读取
+
+普通血缘 API 默认仍限 65,536 字符。完整任务仍超过这一上限、且只需要读取证据时，
+在 `POST /api/sql/subfield-lineage` 的原请求中加 `"allow_long_reads": true`；
+最多 524,288 字符，保留原 SQL、语句顺序与证据行号，不按分号拆任务。
+这个选项不做正式剪枝，不与剪枝目标、评审或模板/UDF 回执合用；其余调用照旧。
+
+### 点名的键和整列键清单
+
+- 在 `pruning_targets[].paths` 点名时，只对这些路径给结论；`decision_scope=EXPLICIT_PATHS` 不代表整列已检查。
+- 不点名时，提供同版本的物理列和键清单，带 `complete: true`、`version` 和 `evidence`。没有完整清单只列已找到的键，不给这些自动候选「可剪」。
+- 如果调用流程要求**未核对完整目录就不给任何可剪结论**，在请求加 `"require_complete_key_inventory": true`。缺目录时，原本可剪的点名键也返回 `UNKNOWN`；已证必保的键不受影响。
+- `inventory_complete` 只表示提交并核对了完整清单，不能因为传了几个待查键就显示为真。
 
 ## 2. 实际任务要给哪些材料
 
