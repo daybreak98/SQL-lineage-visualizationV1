@@ -24,7 +24,29 @@ type RequiredResult = {
 
 const percent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 });
 
-function readResult(response: unknown, target: Target): RequiredResult | null {
+// Match keys and array slots, not their display spelling. A quoted dot stays part of the key.
+function pathIdentity(path: string): string {
+  if (!path.startsWith('$')) return 'raw:' + path;
+  const token = /\.([\p{L}\p{N}_]+)|\[(0|[1-9]\d*)\]|\[("(?:[^"\\]|\\.)*")\]|\['((?:[^'\\]|\\['\\])*)'\]|(::json)/uy;
+  const steps: [string, string][] = [];
+  let cursor = 1;
+  while (cursor < path.length) {
+    token.lastIndex = cursor;
+    const part = token.exec(path);
+    if (!part) return 'raw:' + path;
+    cursor = token.lastIndex;
+    if (part[1] !== undefined) steps.push(['key', part[1]]);
+    else if (part[2] !== undefined) steps.push(['index', part[2]]);
+    else if (part[3] !== undefined) {
+      try { steps.push(['key', JSON.parse(part[3]) as string]); }
+      catch { return 'raw:' + path; }
+    } else if (part[4] !== undefined) steps.push(['key', part[4].replace(/\\(['\\])/g, '$1')]);
+    else steps.push(['reparse', '']);
+  }
+  return JSON.stringify(steps);
+}
+
+function readResult(response: unknown, target: Target): Omit<RequiredResult, 'recall'> | null {
   const pruning = readPruning(response);
   if (!pruning) return null;
   const matches = (row: Record<string, unknown>) => row.source === target.source && row.column === target.column;
@@ -44,7 +66,6 @@ function readResult(response: unknown, target: Target): RequiredResult | null {
     table: target.source,
     field: target.column,
     required_subfields: [...verdicts].filter(([, status]) => status === 'KEEP').map(([path]) => path),
-    recall: null,
     coverage: { checked, candidates, rate: candidates ? checked / candidates : null },
   };
 }
@@ -57,11 +78,18 @@ export default function RequiredSubfieldsPage() {
   const [path, setPath] = useState('');
   const [annotations, setAnnotations] = useState('');
   const [udfs, setUdfs] = useState<UdfDraft[]>([emptyUdf()]);
-  const [result, setResult] = useState<RequiredResult | null>(null);
+  const [queryResult, setResult] = useState<Omit<RequiredResult, 'recall'> | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [copyStatus, setCopyStatus] = useState('');
   const canSubmit = Boolean(sql.trim() && source.trim() && column.trim());
+  const labels = new Set(annotations.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(pathIdentity));
+  const confirmed = new Set(queryResult?.required_subfields.map(pathIdentity));
+  const hits = [...labels].filter(path => confirmed.has(path)).length;
+  const result: RequiredResult | null = queryResult && {
+    ...queryResult,
+    recall: labels.size ? { hits, labels: labels.size, rate: hits / labels.size } : null,
+  };
 
   function clearResult() {
     setResult(null);
@@ -86,7 +114,6 @@ export default function RequiredSubfieldsPage() {
     }));
     const request = { sql, dialect, ...(udfUsage.length ? { udf_field_usage: udfUsage } : {}) };
     const target = { source: source.trim(), column: column.trim() };
-    const labels = new Set(annotations.split(/\r?\n/).map(line => line.trim()).filter(Boolean));
     setBusy(true);
     try {
       const response = await analyzeSubfieldSql({ ...request, pruning_targets: [target] });
@@ -94,10 +121,6 @@ export default function RequiredSubfieldsPage() {
       if (!next) {
         setError('未获得查询结果，请重试。');
         return;
-      }
-      if (labels.size) {
-        const hits = next.required_subfields.filter(path => labels.has(path)).length;
-        next.recall = { hits, labels: labels.size, rate: hits / labels.size };
       }
       if (path.trim()) {
         const candidate = normalizePath(path);
@@ -188,11 +211,9 @@ export default function RequiredSubfieldsPage() {
               <textarea className="required-fields__udf-paths" value={annotations} spellCheck={false}
                 placeholder="每行一个，例如 $.event.id" onChange={event => {
                   setAnnotations(event.target.value);
-                  setResult(current => current?.recall ? { ...current, recall: null } : current);
                   setCopyStatus('');
                 }} />
             </label>
-            <small>填好后查询；标注只用于本页评测。</small>
           </details>
           <div className="required-fields__actions">
             <button type="submit" className="required-fields__submit" disabled={!canSubmit || busy}>

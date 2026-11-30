@@ -82,7 +82,7 @@ it('evaluates only exact confirmed paths against distinct nonblank local labels'
   render(<RequiredSubfieldsPage />);
   fireEvent.click(screen.getByText('评测（选填）'));
   fireEvent.change(screen.getByLabelText('人工确认的不可剪路径'), {
-    target: { value: ' $.event.id \r\n\r\n$.event.id\n$["event"]["id"]\n$.event.type' },
+    target: { value: ' $.event.id \r\n\r\n$.event.id\n$["event"]["id"]\n$.event.type\n$["event.id"]' },
   });
   submit();
 
@@ -100,6 +100,9 @@ it('evaluates only exact confirmed paths against distinct nonblank local labels'
     fireEvent.click(result.getByRole('button', { name: '复制结果' }));
     expect(await result.findByRole('button', { name: '已复制' })).toBeInTheDocument();
     expect(JSON.parse(writeText.mock.calls[0][0]).recall).toEqual({ hits: 1, labels: 3, rate: 1 / 3 });
+    fireEvent.change(screen.getByLabelText('人工确认的不可剪路径'), { target: { value: '$["event"]["id"]' } });
+    expect(result.getByText('100%')).toBeInTheDocument();
+    expect(api).toHaveBeenCalledTimes(1);
   } finally {
     if (saved) Object.defineProperty(navigator, 'clipboard', saved);
     else Reflect.deleteProperty(navigator, 'clipboard');
