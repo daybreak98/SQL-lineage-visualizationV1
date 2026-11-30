@@ -238,18 +238,19 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
             if lexical_protection:
                 hooks["allow_root_ordered_star"] = False
             result = analyze_subfields(request.sql, request.dialect, schemas, **hooks)
-            if function_capture is not None and function_capture.is_concat:
-                def replay_concat(verified):
+            if function_capture is not None and (function_capture.is_concat or function_capture.is_hive_root_array):
+                def replay_path(verified):
                     # Keep observations tied to one analysis run even when write observers are enabled.
                     replay_scope = type(write_scope)() if write_scope is not None else None
                     replay_hooks = ({"observe_bound_query": replay_scope.observe_query,
                                      "observe_statement": replay_scope.observe_statement}
                                     if replay_scope is not None else {})
-                    facts = analyze_subfields(request.sql, request.dialect, schemas,
-                                              verified_concat=verified, **replay_hooks)
+                    proof_key = "verified_hive_root" if function_capture.is_hive_root_array else "verified_concat"
+                    replay_hooks[proof_key] = verified
+                    facts = analyze_subfields(request.sql, request.dialect, schemas, **replay_hooks)
                     return facts, replay_scope
 
-                accepted = function_capture.result(result, replay_verified_concat=replay_concat)
+                accepted = function_capture.result(result, replay_verified_path=replay_path)
                 if accepted is not None:
                     (result, write_scope), function_block = accepted
         except SourceSchemaConflict as exc:
@@ -317,10 +318,11 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
                           "message": "Import the already-rendered SQL to analyze its active branch.",
                       }]}
     if function_capture is not None:
-        if not function_capture.is_concat:
+        if not (function_capture.is_concat or function_capture.is_hive_root_array):
             function_block = function_capture.result(result)
         if function_block is not None:
-            name = "builtin_concat_path_evidence" if function_capture.is_concat else "udf_output_path_evidence"
+            name = ("builtin_hive_root_array_path_evidence" if function_capture.is_hive_root_array
+                    else "builtin_concat_path_evidence" if function_capture.is_concat else "udf_output_path_evidence")
             result = {**result, name: function_block}
     if request.template_render_context is not None:
         from app.api.template_render_receipt import template_render_receipt

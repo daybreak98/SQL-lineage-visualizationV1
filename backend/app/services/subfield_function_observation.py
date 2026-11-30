@@ -16,6 +16,7 @@ from app.services.subfield_function_contract import (
 MAX_BYTES = 4096
 OUTPUT_BUILTIN = "builtin:get_json_object:v1"
 CONCAT_BUILTIN = "builtin:concat:v1"
+HIVE_DOTTED_ROOT_BUILD = "apache-hive:3.1.3"
 
 
 @dataclass(frozen=True)
@@ -133,7 +134,7 @@ def verify_live_call(authority, approval, managed, live, ctx, observed, receipt_
 def begin(request, body):
     """Accept a handle, not a config, observation, session ID, or rule."""
     handle = body.function_binding_receipt_id
-    if (request is None or body.dialect != "spark" or body.protected_outputs is not None
+    if (request is None or body.dialect not in {"spark", "hive"} or body.protected_outputs is not None
             or body.candidate_keys is not None or body.include_two_step_evidence
             or body.template_render_context is not None or len(body.sql) > 32768
             or type(handle) is not str or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", handle)):
@@ -151,8 +152,12 @@ def begin(request, body):
     pinned = authority.registry.lookup(handle)
     outer = authority.registry.lookup(pin.output_reader_receipt_id)
     digest = sha256(body.sql.encode("utf-8")).hexdigest()
+    hive_reader = body.dialect == "hive"
     if (not pin.collector_id or not pin.engine_build or pinned is None or outer is None
-            or pin.receipt_id == pin.output_reader_receipt_id
+            or (hive_reader and (pin.engine_build != HIVE_DOTTED_ROOT_BUILD
+                                 or pinned.implementation_id != OUTPUT_BUILTIN
+                                 or pin.receipt_id != pin.output_reader_receipt_id))
+            or (not hive_reader and pin.receipt_id == pin.output_reader_receipt_id)
             or pinned.sql_sha256 != digest or outer.sql_sha256 != digest
             or pinned.dialect != body.dialect or outer.dialect != body.dialect
             or min(pinned.expires_at, outer.expires_at) <= time.time()):
@@ -179,6 +184,7 @@ class Capture:
         self.concat_count = 0
         pinned = authority.registry.lookup(pin.receipt_id)
         self.is_concat = pinned is not None and pinned.implementation_id == CONCAT_BUILTIN
+        self.is_hive_root_array = dialect == "hive"
 
     def observe_concat(self, site):
         if self.is_concat:
@@ -238,15 +244,31 @@ class Capture:
         if len(candidates) == 1:
             self.site = candidates[0]
 
-    def result(self, facts, *, replay_verified_concat=None):
-        site = self.concat_site if self.is_concat else self.site
+    def result(self, facts, *, replay_verified_path=None):
+        site = (self.authority.registry.lookup(self.pin.receipt_id) if self.is_hive_root_array
+                else self.concat_site if self.is_concat else self.site)
         if (site is None or facts["coverage"].get("parsed") is not True
                 or facts["coverage"].get("partial") or facts["coverage"].get("sql_sha256") != self.digest
                 or any(x["statement"] != 1 for x in facts["mappings"])
                 or any(x["statement"] is None for x in facts["unknowns"])):
             return None
         consumer = self._project_concat if self.is_concat else self._project
-        if self.is_concat and replay_verified_concat is not None:
+        if self.is_hive_root_array:
+            if replay_verified_path is None or any(tag in self.sql for tag in ("${", "{%", "{{")):
+                return None
+
+            def consumer(live):
+                verified = self._verify_hive_dotted_root(live, site)
+                if verified is None:
+                    return None
+                start, end = verified.path_span
+                return replay_verified_path(verified), {
+                    "engine_build": live.engine_build,
+                    "json_path_position": {"start": start, "end": end},
+                    "pruning_authorized": False,
+                }
+
+        elif self.is_concat and replay_verified_path is not None:
             from app.services.subfield import VerifiedConcatPath
 
             def consumer(live):
@@ -255,9 +277,34 @@ class Capture:
                     return None
                 verified = VerifiedConcatPath(self.digest, self.concat_site,
                                              tuple((p["kind"], p["value"]) for p in block["path_typed"]))
-                return replay_verified_concat(verified), block
+                return replay_verified_path(verified), block
 
         return consume_current(self.authority, self.managed, self.digest, self.dialect, consumer)
+
+    def _verify_hive_dotted_root(self, live, receipt):
+        from app.services.subfield import VerifiedHiveRootPath
+        from app.services.subfield_hive_path import written_path
+
+        key = (receipt.statement_index, receipt.call_start, receipt.call_end)
+        ctx = ReceiptContext(self.sql, self.dialect, live.engine_id, live.session_generation, int(time.time()))
+        observed = next((call for call in live.calls if type(call) is ObservedCall
+                         and (call.invocation.statement_index, call.invocation.call_start,
+                              call.invocation.call_end) == key), None)
+        if (not verify_live_call(self.authority, self.pin, self.managed, live, ctx,
+                                 observed, receipt.receipt_id, key)
+                or observed.invocation.implementation_id != OUTPUT_BUILTIN
+                or observed.invocation.resolved_builtin_id != OUTPUT_BUILTIN
+                or observed.return_type != "string" or len(observed.arguments) != 2
+                or any(a.type_name != "string" or a.implicit_conversion is not False for a in observed.arguments)):
+            return None
+        start, end = observed.arguments[1].span
+        raw = self.sql[start:end]
+        if not re.fullmatch(r"'\$\.\[[0-9]{1,9}\](?:\.[A-Za-z_][A-Za-z0-9_]*|\[[0-9]{1,9}\])*'", raw):
+            return None
+        selectors, exact = written_path(raw)
+        if exact:
+            return VerifiedHiveRootPath(self.digest, key[0], key[1:], (start, end), selectors)
+        return None
 
     def _project_concat(self, live):
         site = self.concat_site

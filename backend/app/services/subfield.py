@@ -41,6 +41,15 @@ class VerifiedConcatPath:
 
 
 @dataclass(frozen=True)
+class VerifiedHiveRootPath:
+    sql_sha256: str
+    statement: int
+    call_span: tuple[int, int]
+    path_span: tuple[int, int]
+    tokens: tuple[tuple[str, str | int], ...]
+
+
+@dataclass(frozen=True)
 class Origin:
     source: str
     column: str
@@ -461,6 +470,7 @@ class Analysis:
         self.allow_multi_coalesce = False
         self.on_concat_literal_site = None
         self.verified_concat = None
+        self.verified_hive_root = None
         self.allow_concat_literal_site = False
         self.concat_literal_sites = set()
         self.source_string_tokens = None
@@ -587,6 +597,17 @@ class Analysis:
         meta = node.meta
         return ("start" in meta and "end" in meta and not isinstance(node.parent, exp.Dot)
                 and self.sql[meta["start"]:meta["end"] + 1].lower() == name)
+
+    def verified_hive_root_position(self, extractor, path):
+        proof = self.verified_hive_root
+        if proof is None or proof.statement != self.statement or type(path) is not exp.Literal or not path.is_string:
+            return None
+        raw = self.map_key_position(path)
+        end = self.call_closer(extractor.meta["end"] + 1)
+        if (raw is not None and (raw["start"], raw["end"]) == proof.path_span
+                and end is not None and (extractor.meta["start"], end.end + 1) == proof.call_span):
+            return raw
+        return None
 
     def observe_concat_literal_site(self, extractor, path):
         if (not self.allow_concat_literal_site or self.macro_context is not None
@@ -1100,6 +1121,12 @@ class Analysis:
             # resolved Spark builtin. Do not treat it as an ordinary path.
             tokens = path_tokens(path_expression)
             builtin = self.is_unqualified_builtin(node, "get_json_object")
+            hive_root_position = None
+            if (builtin and tokens is None and clause in {"SELECT", "WHERE"} and body.exact is not None
+                    and body.source_binding_status == "SQL_NAMED_RELATION_COLUMN"):
+                hive_root_position = self.verified_hive_root_position(node, path_expression)
+                if hive_root_position is not None:
+                    tokens = self.verified_hive_root.tokens
             bound_concat = None
             if ((record or self.verified_concat is not None) and builtin
                     and tokens is None and body.exact is not None):
@@ -1175,6 +1202,8 @@ class Analysis:
                         extra["json_path_argument_positions"] = [
                             {"start": arg.span[0], "end": arg.span[1]} for arg in bound_concat.arguments
                         ]
+                    if hive_root_position is not None:
+                        extra["json_path_position"] = hive_root_position
                     self.use(origin, role, clause, "EXTRACT", node, **extra)
             return Value((origin,), body.slots, "EXTRACT", origin, body.generator_ports, body.source_binding_status)
         if isinstance(node, exp.If):
@@ -2674,7 +2703,8 @@ class Analysis:
 
 def analyze_subfields(sql: str, dialect: str = "spark", source_schemas: Mapping | None = None, *,
                       observe_bound_query=None, observe_statement=None, allow_root_ordered_star=True,
-                      observe_concat_literal_site=None, verified_concat: VerifiedConcatPath | None = None) -> dict:
+                      observe_concat_literal_site=None, verified_concat: VerifiedConcatPath | None = None,
+                      verified_hive_root: VerifiedHiveRootPath | None = None) -> dict:
     """Return SQL-level facts; complete caller declarations can rule out source columns."""
     if dialect not in {"spark", "hive"}:
         raise ValueError("dialect must be 'spark' or 'hive'")
@@ -2687,4 +2717,7 @@ def analyze_subfields(sql: str, dialect: str = "spark", source_schemas: Mapping 
     if (dialect == "spark" and type(verified_concat) is VerifiedConcatPath
             and verified_concat.sql_sha256 == hashlib.sha256(sql.encode("utf-8")).hexdigest()):
         analysis.verified_concat = verified_concat
+    if (dialect == "hive" and type(verified_hive_root) is VerifiedHiveRootPath
+            and verified_hive_root.sql_sha256 == hashlib.sha256(sql.encode("utf-8")).hexdigest()):
+        analysis.verified_hive_root = verified_hive_root
     return analysis.run()
