@@ -46,7 +46,7 @@ it('keeps partial facts, selected output proof and the explicit key decision ind
   check();
   expect(await summary().findByText(/每个所选输出均已取得普通路径读取证据/)).toBeVisible();
   expect(summary().getByText('在所选范围未观察到')).toBeVisible();
-  expect(summary().getByText(/可作为待核查的剪枝候选/)).toBeVisible();
+  expect(summary().getByText(/在所选输出里没有找到读取证据/)).toBeVisible();
   expect(mock).toHaveBeenCalledTimes(4);
 });
 

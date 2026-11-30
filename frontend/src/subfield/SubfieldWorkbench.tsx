@@ -8,6 +8,7 @@ import { graphFacts } from './graph-model.mjs';
 import { layeredGraphFacts } from './layered-graph.mjs';
 import { ReactGraph } from './ReactGraph';
 import { AnalysisReports, ReviewSummary } from './EvidenceReports';
+import PruningResults, { readPruning, type PruningResult } from './PruningResults';
 import EtlWriteScope from './EtlWriteScope';
 import { parseTemplateRenderContext, verifyTemplateOrigin, type TemplateOrigin, type TemplateRenderContext } from './templateOrigin';
 import { layeredSQL, twoJsonSQL } from './workbench.mjs';
@@ -64,7 +65,7 @@ type ReadTarget = NonNullable<ReturnType<typeof preferredJsonReadLocation>>;
 type Check = { status: CheckState; path: string; ports: Output[]; message: string; candidate?: Candidate; proof?: CandidateProof | null; observedOutputs?: Output[] };
 const checkCopy: Record<CheckState, string> = {
   observed: '只确认列出的输出，不外推其他输出。',
-  'not-observed': '可作为待核查的剪枝候选。键是否存在、修改是否有影响仍需核对；不提供删除授权。',
+  'not-observed': '只表示在所选输出里没有找到读取证据。键是否存在、修改是否有影响仍需核对；不提供删除授权。',
   unknown: '服务没有提供可确认的逐键结果。请核对源字段、输出范围和未决记录。',
 };
 function PathChip({ state, label }: { state: CheckState; label?: string }) {
@@ -222,6 +223,8 @@ export default function SubfieldWorkbench() {
   const [review, setReview] = useState<unknown>(null), [reviewStatus, setReviewStatus] = useState('尚未执行高级核查。');
   const [pathProof, setPathProof] = useState<string | null>(null);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
+  const [pruning, setPruning] = useState<PruningResult | null>(null);
+  const [pruningError, setPruningError] = useState('');
   const pending = useRef(false);
   const revision = useRef(0);
   const [analysisSnapshot, setAnalysisSnapshot] = useState<EvidenceSnapshot | null>(null);
@@ -324,7 +327,7 @@ export default function SubfieldWorkbench() {
     revision.current++;
     receiptLocation.current = false;
     twoStepLocation.current = false; setTwoStepOutputId('');
-    setPositionIndex(null); setPathProof(null);
+    setPositionIndex(null); setPathProof(null); clearPruning();
     setAnalysisSnapshot(null); setReviewSnapshot(null); setDownloadError(''); setDownloading(false);
     setResult(null); setSurface('table'); setSelected(null); setPicked(null); setQuery(''); setError('');
     setProtectedSlots([]); setRangeChanged(false); setKeyChecking(false); setReview(null); setReviewStatus('尚未执行高级核查。'); setCheck(null); setCandidatePath(''); setCandidateSource(''); setCandidateColumn(''); setLocation(null);
@@ -408,6 +411,32 @@ export default function SubfieldWorkbench() {
     const mode = example.dialect === 'hive' ? 'hive' : 'spark';
     clearTemplatePackage(); reset(); setRenderedDraft(false); setSql(example.sql); setDialect(mode); setSchemas(''); setExample(example);
     if (run) void analyze(example.sql, mode, '', example);
+  }
+  function clearPruning() {
+    setPruning(null); setPruningError('');
+  }
+  async function runPruning() {
+    if (pending.current || !analysisSnapshot) return;
+    clearPruning();
+    const source = candidateSource.trim(), column = candidateColumn.trim();
+    if (!source || !column) { setPruningError('请填写源表和 JSON 列。'); return; }
+    const raw = inputMode === 'key' ? candidatePath : candidatePath.trim();
+    const path = raw === '' ? null : inputMode === 'key' ? '$[' + JSON.stringify(raw) + ']'
+      : raw.startsWith('$') ? raw : '$.' + raw;
+    const base = analysisSnapshot.request;
+    const request: Request = { sql: base.sql, dialect: base.dialect,
+      ...(base.source_schemas === undefined ? {} : { source_schemas: base.source_schemas }),
+      pruning_targets: [{ source, column, ...(path === null ? {} : { paths: [path] }) }] };
+    const issued = revision.current;
+    pending.current = true; setBusy(true);
+    try {
+      const response = readPruning(await analyzeSubfieldSql(request));
+      if (issued !== revision.current) return;
+      setPruning(response);
+      if (!response) setPruningError('服务未返回正式剪枝结果。');
+    } catch (exception) {
+      if (issued === revision.current) setPruningError(exception instanceof Error ? exception.message : '未取得正式剪枝结果。');
+    } finally { pending.current = false; setBusy(false); }
   }
   function invalidateReview() {
     revision.current++;
@@ -666,28 +695,36 @@ export default function SubfieldWorkbench() {
         {task.observed.length > 0 && <p className="j-path-destination">例如：{task.observed.slice(0, 3).map(pathLabel).join('；')}
           {task.outputs.length > 0 && ` → 路径关联输出：${task.outputs.slice(0, 3).map(output => output.output ?? '未命名输出').join('、')}`}
           {task.outputs.length > 0 && task.observed.some(item => !task.byPath.has(item.id)) && '。部分读取的下游暂不能判断。'}</p>}
-        <p className="j-scope">{scope} · {reviewBoundary}</p>
-        <form className="j-path-check" onSubmit={event => { event.preventDefault(); runKeyCheck(); }}>
+        <p className="j-scope"><strong>整份 SQL 剪枝</strong> · 检查整份提交的 SQL，不受所选输出限制。</p>
+        <form className="j-path-check" onSubmit={event => { event.preventDefault(); void runPruning(); }}>
           <label>源表 <input list="j-source-tables" value={candidateSource} disabled={busy} onChange={event => {
-            setCandidateSource(event.target.value); setCandidateColumn(''); invalidateReview();
+            setCandidateSource(event.target.value); setCandidateColumn(''); invalidateReview(); clearPruning();
           }} /></label>
           <datalist id="j-source-tables">{[...new Set(sourceColumns.map(item => item.source))].map(source => <option key={source} value={source} />)}</datalist>
           <label>JSON 列 <input list="j-source-columns" value={candidateColumn} disabled={busy} onChange={event => {
-            setCandidateColumn(event.target.value); invalidateReview();
+            setCandidateColumn(event.target.value); invalidateReview(); clearPruning();
           }} /></label>
           <datalist id="j-source-columns">{sourceColumns.filter(item => item.source === candidateSource).map(item => <option key={item.column} value={item.column} />)}</datalist>
           <label>{inputMode === 'path' ? 'JSON 路径' : 'JSON 顶层键名'} <input id="j-candidate-path" value={candidatePath}
             placeholder={inputMode === 'path' ? '例如 $.user_id' : '例如 a.b'} disabled={busy} onChange={event => {
-            setCandidatePath(event.target.value); invalidateReview();
+            setCandidatePath(event.target.value); invalidateReview(); clearPruning();
           }} /></label>
-          <button className="btn-primary" type="submit" disabled={busy || !selectedOutputs.length}>检查键</button>
+          <button className="btn-primary" type="submit" disabled={busy}>检查整份 SQL</button>
         </form>
+        <p className="j-scope">点名路径不是完整键目录。留空则检查服务能取得的键；完整键目录可通过「示例与分析选项」下的源列清单 JSON 提供。</p>
         <p className="j-scope j-key-mode"><button className="btn" type="button" disabled={busy} onClick={() => {
-          setInputMode(inputMode === 'path' ? 'key' : 'path'); invalidateReview();
+          setInputMode(inputMode === 'path' ? 'key' : 'path'); invalidateReview(); clearPruning();
         }}>{inputMode === 'path' ? '按字面键名' : '按 JSON 路径'}</button>
-          {inputMode === 'path' ? '支持 $.user_id 这样的顶层路径。' : '按原样检查；a.b 与 $.a 都是完整键名。'}
-          {inputMode === 'key' && <button className="btn" type="button" disabled={busy || !selectedOutputs.length} onClick={() => runKeyCheck(true)}>检查空键</button>}
+          {inputMode === 'path' ? '例如 $.user_id 或 $.item.id。' : '按原样检查；a.b 与 $.a 都是完整键名。'}
         </p>
+        {pruningError && <p role="alert">{pruningError}</p>}
+        {pruning && <PruningResults result={pruning} />}
+        <p className="j-scope"><strong>旧版观察诊断（所选输出）</strong> · 观察到或未观察到都不是剪枝结论。</p>
+        <p className="j-scope">{scope} · {reviewBoundary}</p>
+        <div className="actions">
+          <button className="btn" type="button" disabled={busy || !selectedOutputs.length} onClick={() => runKeyCheck()}>检查键</button>
+          {inputMode === 'key' && <button className="btn" type="button" disabled={busy || !selectedOutputs.length} onClick={() => runKeyCheck(true)}>检查空键</button>}
+        </div>
         <details className="j-advanced-review" ref={scopeDetails}><summary>检查范围：{scopeText}</summary>
           {roots.length > 0 && <fieldset disabled={busy}><legend>手动选择检查输出</legend>
             <p className="j-scope">默认检查当前 SQL 的全部可选输出。只取消本次问题确实不涉及的输出；缩小范围后的结果仅适用于所选输出。</p>
@@ -707,7 +744,7 @@ export default function SubfieldWorkbench() {
           ? '键检查：范围已改变，请重新检查。此前结果已失效。' : '键检查：尚未检查'}</p>}
         {check && <section className="j-path-result" aria-label="键检查回执">
           <p className="j-scope">本次保护输出：{allSelected ? `全部 ${check.ports.length} 个输出 · ` : ''}{check.ports.map(outputLabel).join('、')}</p>
-          <div role="status">键判定：<PathChip state={check.status} label={check.status === 'not-observed' ? '在所选范围未观察到' : undefined} /> <strong>{check.candidate && `${check.candidate.source} · ${check.candidate.column} · `}{check.path || '未输入路径'}</strong> · {check.message}</div>
+          <div role="status">所选输出诊断：<PathChip state={check.status} label={check.status === 'not-observed' ? '在所选范围未观察到' : undefined} /> <strong>{check.candidate && `${check.candidate.source} · ${check.candidate.column} · `}{check.path || '未输入路径'}</strong> · {check.message}</div>
           {!!check.observedOutputs?.length && <p className="j-scope">所选输出已证读点：{check.observedOutputs.map(outputLabel).join('、')}</p>}
           {check.proof && check.candidate && <ul className="j-scope">
             <li>{`输出 ${outputLabel(check.ports[0])} 的 SELECT 读取了 ${check.proof.path}，与键 ${JSON.stringify(check.candidate.key)} 重叠。`}
@@ -901,7 +938,7 @@ export default function SubfieldWorkbench() {
               <summary>高级核查记录</summary>
               <button type="button" disabled={busy || !protectedSlots.length} onClick={() => void runReview()}>核查所选输出</button>
               <p role="status">{reviewStatus}</p>
-              {review != null && <><p>仅限当前 SQL 和所选根输出；未证明裁剪安全。未列出的路径不能据此判定为可删。</p>
+              {review != null && <><p>旧版观察诊断，仅限当前 SQL 和所选根输出。观察到或未观察到都不是剪枝结论。</p>
                 <ReviewSummary value={review} pick={onReviewPick} preview={previewEvidence} />
                 <Raw value={review} title="查看原始评审 JSON" /></>}
             </details>}

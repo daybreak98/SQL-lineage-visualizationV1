@@ -63,6 +63,7 @@ interface SubfieldAnalysisRequest {
   include_two_step_evidence?: boolean;
   template_render_context?: TemplateRenderContext;
   candidate_keys?: { source: string; column: string; keys: string[] }[];
+  pruning_targets?: { source: string; column: string; paths?: string[] }[];
 }
 
 export function analyzeSubfieldSql(payload: SubfieldAnalysisRequest) {
