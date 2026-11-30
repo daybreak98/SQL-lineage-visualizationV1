@@ -88,7 +88,7 @@ $result.pruning.entries | Select-Object path, status, reason
 }
 ```
 
-`pruning.targets[].inventory_complete: false` 表示没有提供显式候选或键目录，只能检查从 SQL 中识别到的路径。这个字段只说明待查 JSON 键的范围，和表的列目录 `complete` 是两回事；为 `true` 也不表示系统已核实目录真实、完整或同版。
+`pruning.targets[].inventory_complete` 只表示这次请求提供了该列的完整键目录声明、版本和来源，且能与目标表列对应；系统不替调用方到生产核实目录。`false` 不代表没检查：点名的键仍可单独判断，未点名的键没有完整目录则不会被判为可剪。用 `decision_scope` 区分这两种情况。
 
 没传待查键或键目录时，若 SQL 确实沿 `$.exp_params::json.ad_placement_params::json.is_ad_photo` 读到最终结果，自动结果也会检查沿途已证的 `$.exp_params::json.ad_placement_params`。这不会补猜 SQL 没读过的键。传了 `paths` 则仍只检查指定项。
 
@@ -114,7 +114,7 @@ Hive 中，`get_json_object(e.payload, '$.groups.id')` 也可能从数组元素�
 
 Hive 显式使用 `[*]` 时也一样：后面读到的 `[1]` 可能是展开后的位置，不是原表里第 2 个元素。如果展开只得到一个对象，后续也可能直接读它的命名键。候选仍填原表的实际路径，不能按展开后的下标删原数据。
 
-**Hive 路径按原 SQL 判断。** Hive 3.1.3 中，`$.obj["leaf"]` 可能返回整个 `obj`，并不等同于 `$.obj.leaf`；`$.a/b` 也可能读取键 `a`。如果不能确认其余路径，只把已能定位的那段 JSON 判为不确定，无关键仍可剪。填候选路径时仍按原表的实际键来写；例如含冒号的一个键写成 `$["ns:key"]`。参见 [Hive 原生实现](https://github.com/apache/hive/blob/rel/release-3.1.3/ql/src/java/org/apache/hadoop/hive/ql/udf/UDFJson.java#L123-L229)。
+**Hive 路径按原 SQL 判断。** 有服务端回执确认 Hive 3.1.3 原生 `get_json_object` 时，读取证据可把 `$.[0].key` 识别为 `$[0].key`，并保留原写法的定位。这不适用于 `$.items.[0].key`、Spark 或同名 UDF，也不自动给出可剪结论。 Hive 3.1.3 中，`$.obj["leaf"]` 可能返回整个 `obj`，并不等同于 `$.obj.leaf`；`$.a/b` 也可能读取键 `a`。如果不能确认其余路径，只把已能定位的那段 JSON 判为不确定，无关键仍可剪。填候选路径时仍按原表的实际键来写；例如含冒号的一个键写成 `$["ns:key"]`。参见 [Hive 原生实现](https://github.com/apache/hive/blob/rel/release-3.1.3/ql/src/java/org/apache/hadoop/hive/ql/udf/UDFJson.java#L123-L229)。
 
 **Spark 也按实际路径判断，但不套用 Hive 的解释。** Spark 中 `$.obj:leaf` 读的是一个叫 `obj:leaf` 的键，不是 `obj` 下的 `leaf`；检查原表时用 `$["obj:leaf"]`。普通路径不受影响。路径含 SQL 转义而未确认 Spark 会话的转义方式时，不猜键名，只保护两种写法都能确认的那段 JSON；连父路径也无法确认时，保护实际输入的 JSON 列。显式设置可确认键名，但不是其他键可剪的证明。参见 [Spark 原生路径解析](https://github.com/apache/spark/blob/v3.5.5/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/jsonExpressions.scala#L53-L96)。
 

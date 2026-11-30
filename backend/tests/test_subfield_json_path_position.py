@@ -147,8 +147,9 @@ def test_static_extract_uses_keep_distinct_spans_for_repeated_literals_and_ignor
 
 
 def test_unverified_literal_position_keeps_function_span(monkeypatch):
+    # The public API rejects incompatible versions; this tests the parser fallback.
     monkeypatch.setattr(sqlglot, "__version__", "unverified")
-    item, shop = _request(SQL_A)["uses"]
+    item, shop = analyze_subfields(SQL_A, "spark")["uses"]
     assert item["position"] == _position(7, 22, 1, 22)
     assert shop["position"] == _position(66, 81, 2, 22)
     for use in (item, shop):

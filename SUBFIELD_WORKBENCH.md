@@ -47,7 +47,7 @@ Spark 的 FROM 和 CROSS JOIN LATERAL 都会检查表函数的实参。若实参
 
 可分析 Hive CREATE [OR REPLACE] VIEW … PARTITIONED ON (…) AS SELECT … 导出语句，不丢分区列或 SQL 行号；同一份归档包含多个任务时，按完整的任务编号和 dagId 分开分析，再合并对同一键的影响。缺 UDF 实现时，只有通过该函数才能影响结果的路径返回 UNKNOWN；同一路径如有独立的最终值或过滤证据，仍返回 KEEP。
 
-不传 `paths` 时，会检查该列在 `source_schemas.<表名>.json_paths.<JSON列名>` 提供的键，以及 SQL 中识别出的键。没有提供键清单时，`inventory_complete: false` 表示只能列出 SQL 里知道的键。若有 UDF 的 SQL 实现，可在 `udf_sql` 里传 `CREATE TEMPORARY MACRO` 定义；分析会从调用处绑定实际输入。只有函数名、没有实现时，可能受影响的键仍为不确定。
+不传 `paths` 时，会检查提供给这列的键，以及 SQL 中识别出的键。想对整列的键给可剪结论，在 `source_schemas.<表名>` 提供 `complete: true`、`version`、`evidence`，并在 `json_paths.<JSON列名>` 列出完整键清单。未提交完整清单时，可在 `pruning_targets[].paths` 点名待查路径单独判断。若有 UDF 的 SQL 实现，可在 `udf_sql` 里传 `CREATE TEMPORARY MACRO` 定义；只有函数名、没有实现时，可能受影响的键仍为不确定。
 
 前端使用同源 `POST /api/sql/subfield-lineage` 静态分析 SQL。Vite 可通过 `BACKEND_PROXY_TARGET` 配置开发代理（默认 `http://localhost:8000`）。
 

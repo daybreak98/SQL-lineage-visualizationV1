@@ -12,13 +12,16 @@ _VALUE = ("get_json_object(get_json_object(get_json_object(e.payload, '$.exp_par
           "'$.ad_placement_params'), '$.is_ad_photo')")
 
 
-def analyze(dialect='hive', *, explicit=None, inventory=None, expr=_VALUE):
+def analyze(dialect='hive', *, explicit=None, inventory=None, catalog_complete=False, expr=_VALUE):
     target = {'source': 'db.events', 'column': 'payload'}
     request = {'sql': f'SELECT {expr} FROM db.events e', 'dialect': dialect, 'pruning_targets': [target]}
     if explicit is not None:
         target['paths'] = explicit
     if inventory is not None:
-        request['source_schemas'] = {'db.events': {'columns': ['payload'], 'json_paths': {'payload': inventory}}}
+        schema = {'columns': ['payload'], 'json_paths': {'payload': inventory}}
+        if catalog_complete:
+            schema.update(complete=True, version='fixture-v1', evidence='fixture JSON key inventory')
+        request['source_schemas'] = {'db.events': schema}
     with TestClient(app) as client:
         result = client.post('/api/sql/subfield-lineage', json=request)
     assert result.status_code == 200, result.text
@@ -36,15 +39,20 @@ def test_default_listing_includes_the_observed_intermediate_reparse_carrier(dial
     assert pruning['targets'][0]['inventory_complete'] is False
 
 
-def test_explicit_paths_and_supplied_inventory_keep_their_existing_scope():
+def test_reparse_carriers_preserve_explicit_and_catalog_path_scope():
     args = [_LEAF, _SIBLING]
     result = analyze(explicit=args)
     assert {e['path']: e['status'] for e in result['entries']} == {_LEAF: 'KEEP', _SIBLING: 'PRUNE'}
-    result = analyze(inventory=args)
-    entries = {e['path']: e['status'] for e in result['entries']}
+    unverified = analyze(inventory=args)
+    entries = {e['path']: e['status'] for e in unverified['entries']}
+    assert entries[_LEAF] == 'KEEP' and entries[_SIBLING] == 'UNKNOWN'
+    assert _CARRIER not in entries
+    assert unverified['targets'][0]['inventory_complete'] is False
+    confirmed = analyze(inventory=args, catalog_complete=True)
+    entries = {e['path']: e['status'] for e in confirmed['entries']}
     assert entries[_LEAF] == 'KEEP' and entries[_SIBLING] == 'PRUNE'
     assert _CARRIER not in entries
-    assert result['targets'][0]['inventory_complete'] is True
+    assert confirmed['targets'][0]['inventory_complete'] is True
 
 
 def test_unproven_opaque_access_does_not_invent_intermediate_candidates():
