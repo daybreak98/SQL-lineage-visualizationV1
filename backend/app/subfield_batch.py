@@ -12,6 +12,7 @@ from pathlib import Path
 from sqlglot import Dialect
 from sqlglot.errors import SqlglotError
 
+from app.api.subfield_controller import MAX_PRUNING_SQL_CHARS as MAX_LONG_READ_SQL_CHARS
 from app.middleware.local_delivery import MAX_SQL_CHARS, SQL_TIMEOUT_SECONDS
 from app.services.subfield_result_parser import _EXPORTED_TASK, _export_task_starts
 
@@ -47,7 +48,8 @@ def _task_slices(sql: str, dialect: str):
         start_line += text.count("\n")
 
 
-def analyze_export(sql: str, dialect: str, post, *, source_schemas: dict | None = None) -> dict:
+def analyze_export(sql: str, dialect: str, post, *, source_schemas: dict | None = None,
+                   allow_long_reads: bool = False) -> dict:
     """Submit original task slices; each analysis keeps the ordinary API's local coordinates."""
     if len(sql) > MAX_EXPORT_BYTES or len(sql.encode("utf-8")) > MAX_EXPORT_BYTES:
         raise ValueError("输入文件超过 8 MiB。请使用更小的任务导出文件。")
@@ -55,12 +57,15 @@ def analyze_export(sql: str, dialect: str, post, *, source_schemas: dict | None 
         raise ValueError("输入文件没有 SQL。")
 
     tasks = []
+    limit = MAX_LONG_READ_SQL_CHARS if allow_long_reads else MAX_SQL_CHARS
     for task, text in _task_slices(sql, dialect):
         tasks.append(task)
-        if len(text) > MAX_SQL_CHARS:
-            task.update(status="SQL_TOO_LONG", reason=f"单个任务超过普通血缘接口的 {MAX_SQL_CHARS} 字符上限，未提交。")
+        if len(text) > limit:
+            task.update(status="SQL_TOO_LONG", reason=f"单个任务超过普通血缘接口的 {limit} 字符上限，未提交。")
             continue
         payload = {"sql": text, "dialect": dialect}
+        if len(text) > MAX_SQL_CHARS:
+            payload["allow_long_reads"] = True
         if source_schemas is not None:
             payload["source_schemas"] = source_schemas
         try:
@@ -135,6 +140,7 @@ def main(argv=None) -> int:
     parser.add_argument("sql_file", type=Path, help="UTF-8 SQL 导出文件")
     parser.add_argument("--dialect", choices=["spark", "hive"], default="spark")
     parser.add_argument("--port", type=int, default=8000, help="本机分析服务的 API 端口")
+    parser.add_argument("--allow-long-reads", action="store_true", help="按完整任务分析最多 512 Ki 字符的长 SQL，仅返回普通血缘")
     parser.add_argument("--row-csv", action="store_true", help="已确认是单列 CSV 行封装时才使用")
     parser.add_argument("--source-schemas", type=Path, help="可选的 source_schemas JSON 文件")
     parser.add_argument("--output", type=Path, help="另存 UTF-8 JSON；省略则打印 JSON")
@@ -155,7 +161,7 @@ def main(argv=None) -> int:
         if args.row_csv:
             sql, decoded_lines = _decode_row_csv(sql)
         report = analyze_export(sql, args.dialect, lambda payload: _post_lineage(args.port, payload),
-                                source_schemas=schemas)
+                                source_schemas=schemas, allow_long_reads=args.allow_long_reads)
         report.update(source_file=str(args.sql_file), raw_sha256=sha256(raw).hexdigest(),
                       effective_sql_sha256=sha256(sql.encode("utf-8")).hexdigest())
         if args.row_csv:
