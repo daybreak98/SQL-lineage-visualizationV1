@@ -14,18 +14,21 @@
 
 **其中一部分"整列消费"是伪的——键集合在语法树里已经确定（构造函数 / `json_tuple` / `from_json`），本可以拆到亚字段。这部分是本文的核心交付。**
 
+> ⚠️ **本文写于 `55c405a`。`61e75ef` 已关闭其中 3 项（P0-5、F3、F4）。**
+> **当前有效状态与最新准召见 §7；§1~§2 保留为原始记录。**
+
 ---
 
 ## 1. 六个 P0 的处置
 
-| 编号 | 问题 | 处置 |
-|---|---|---|
-| **P0-1** | 两套结论口径并存且可互相矛盾 | **保留**，交实现方给方案（方案要点见 §3） |
-| **P0-2** | 页面未接新结论（能力不可用） | 由实现方判断成本；本节给成本估算 |
-| **P0-3** | `inventory_complete` 假报完整 | **保留**（硬性修改，见 §4） |
-| **P0-4** | 真实语料 PRUNE 不可达 | **本文分析**：哪些可拆到亚字段（§2） |
-| **P0-5** | 3 个红测未修 | **保留** |
-| **P0-6** | UNKNOWN 不给缺口清单 | **保留**（改法见 §4） |
+| 编号 | 问题 | 处置 | 最新状态（`61e75ef`） |
+|---|---|---|---|
+| **P0-1** | 两套结论口径并存且可互相矛盾 | **保留**，交实现方给方案（§3） | ⬜ OPEN |
+| **P0-2** | 页面未接新结论（能力不可用） | 由实现方判断成本（§5） | ⬜ OPEN |
+| **P0-3** | `inventory_complete` 假报完整 | **保留**（硬性修改，§4） | ⬜ OPEN |
+| **P0-4** | 真实语料 PRUNE 不可达 | **本文分析**：哪些可拆到亚字段（§2） | 🔶 **F3/F4 已关闭；F5 与整列锁定仍 OPEN**（§7.4） |
+| **P0-5** | 3 个红测未修 | **保留** | ✅ **CLOSED**（996 passed / 0 failed） |
+| **P0-6** | UNKNOWN 不给缺口清单 | **保留**（改法见 §4） | ⬜ OPEN |
 
 ---
 
@@ -43,8 +46,8 @@
 | # | 形态 | 键集合从哪来 | 当前 dev2 | 应该 |
 |---|---|---|---|---|
 | **F1** | `get_json_object(col,'$.k')` | 字面量 | ✅ 已拆 | 保持 |
-| **F3** | `to_json(named_struct('k', get_json_object(col,'$.k')))`、`json_clean(to_json(...))` | 内层字面量键 | ❌ 判"整列读取"→ 整列 KEEP/UNKNOWN | **按键给 KEEP** |
-| **F4** | `lateral view json_tuple(col,'k1',…,'kN')` | 列别名即键集合 | ❌ 整列 | **N 个键全部可判** |
+| **F3** | `to_json(named_struct('k', get_json_object(col,'$.k')))`、`json_clean(to_json(...))` | 内层字面量键 | ✅ **`61e75ef` 已拆**（k1 KEEP / k2 PRUNE） | 保持 |
+| **F4** | `lateral view json_tuple(col,'k1',…,'kN')` | 列别名即键集合 | ✅ **`61e75ef` 已拆**（19 键可判，含 WHERE 安全性） | 保持 |
 | **F5** | `from_json(col, 'struct<k1:string,k2:string>')` | schema 字符串 | ❌ 整列 | **按 schema 给键** |
 
 **F3 的典型真实写法**（已在语料中出现）：
@@ -83,7 +86,7 @@ to_json_exclude_empty(
 | 样本 | 现在 | 拆开后 |
 |---|---|---|
 | 某元素曝光表（5 键） | 3 KEEP + 2 UNKNOWN | **4 KEEP + 1 UNKNOWN**（`st_merge_array` 属 F3） |
-| 某短视频播放表（19 键，`json_tuple`） | 0 可判 | **19 键全部可判** |
+| 某短视频播放表（19 键，`json_tuple`） | 0 可判 | **19 键全部可判**（`61e75ef` 已实现） |
 
 ### 2.6 给实现的修改建议（P0-4）
 
@@ -156,3 +159,142 @@ to_json_exclude_empty(
 | 误 PRUNE 安全测试 | `/tmp/dev2_p0.py`、星号/UDF/动态键对照 |
 | 形态普查 | `/tmp/p04_refine.py`（22 份 SQL 计数） |
 | 环境 | `/tmp/wtdev2`（`55c405a`）+ `/tmp/venv1126` |
+
+---
+
+## 7. 最新复检（`61e75ef`，2026-11-30 14:22）
+
+> 本节替代 §1 的 P0 状态。**已关闭项不再列为待办**，只保留仍开放的问题。
+
+### 7.1 版本变化
+
+`55c405a → 61e75ef`：54 个提交、+3963/−152、41 个文件。提交主题集中在 JSON_TUPLE / generator / Hive 通配 / Spark GROUP BY ALL 的键级追踪。
+
+### 7.2 准召实测（真实语料）
+
+**样本**：7 份含字面量取键的真实 SQL，共 **44 个 (列, 键) 真值对**（真值 = SQL 文本中 `get_json_object(列, '$.键')` 的字面量键集合）。
+
+| 指标 | 值 | 说明 |
+|---|---|---|
+| **误 PRUNE 率** | **0.0%（0/44）** | 被读的键从未被判为可删 —— 安全底线成立 |
+| **召回**（被读键 → `KEEP`） | **59.1%（26/44）** | 分母是字面量取键数 |
+| `PRUNE` 产出（真实键） | **0 条** | 真实语料仍无可裁结论 |
+| `PRUNE` 产出（虚构键） | **0 条** | 连不存在的键也判不出可删 |
+
+单文件分布：
+
+| 文件 | 真值 | KEEP | 命中 |
+|---|---|---|---|
+| clk_elmt `__np` | 4 | 3 | 3 |
+| show_page `__np` | 4 | 3 | 3 |
+| play_photo `__np` | 14 | 3 | 3 |
+| show_elmt `__np` | 4 | 3 | 3 |
+| task `__np` | 5 | 3 | 3 |
+| play_photo 主 | 5 | 3 | 3 |
+| 某下游视图 | 8 | 8 | **8** |
+
+**召回缺口主要来自两处**：`json_tuple` 形态在真实语料里仍为 `UNKNOWN`（`video_stat_exp_params` 11 条全 UNKNOWN）；整列投影导致的整列锁定（见 §7.4-P0-4R）。
+
+### 7.3 已关闭（不再列为待办）
+
+| 原编号 | 问题 | 关闭证据 |
+|---|---|---|
+| **P0-5** | 3 个红测 | **996 passed / 0 failed**（原 `730 passed / 3 failed`） |
+| **P0-4 · F3** | 构造函数内取键被判"整列" | `to_json(named_struct('k1', get_json_object(p,'$.k1')))` → `k1=KEEP`、`k2=PRUNE` |
+| **P0-4 · F4** | `json_tuple` 无法出键级结论 | 19 键全部可判：3 KEEP（投影内）+ 16 PRUNE；**且 `WHERE k2` 时 k2 正确判 KEEP** |
+
+F4 安全性回归（重点）：
+
+| 用例 | 结果 |
+|---|---|
+| `json_tuple` 单投影 k1 | k1=KEEP，k2/k3=PRUNE |
+| `json_tuple` + `WHERE k2='x'` | k1=KEEP、**k2=KEEP**、k3=PRUNE ✅ |
+| `json_tuple` 结果整体塞进 `named_struct` | k1=KEEP、**k2=KEEP**（保守）✅ |
+
+### 7.4 仍开放的问题
+
+#### P0-4R 真实语料上 `PRUNE` 仍不可达（新编号，替代原 P0-4）
+
+**现象**：在真实 ETL 上，**真实键与虚构键都判不出 `PRUNE`**。而同一引擎在合成样例上可以给出 `PRUNE`。
+
+**实测**
+
+| 用例 | 真实键 | 虚构键 |
+|---|---|---|
+| 某曝光列（被整列投影） | KEEP | **KEEP**（`$.zz_fake_1`、`$.zz_fake_2`） |
+| 某 `json_tuple` 列 | UNKNOWN | UNKNOWN |
+
+**根因（两条，按影响排序）**
+
+1. **整列投影锁死键级**：只要该列在任一处被整列消费，所有键（含不存在的键）统一 `KEEP`。真实 ETL 的大 JSON 列几乎都被整列透传，这是赛题 D5 的现场。
+2. **`json_tuple` 在真实语料里仍 `UNKNOWN`**：合成样例可判，真实文件不可判——说明存在未覆盖的写法差异（行列别名、多列展开、嵌套 lateral）。
+
+**为什么这是 P0**：它决定"哪些键可以裁"这条结论在生产上是 0 产出。§2.6 的 `KEEP_WHOLE` / `KEEP_MIXED` 分档仍需要落地——这是把"整列锁定"与"键级已知"区分开的唯一办法。
+
+**验收**：真实 ETL 上至少产出一条**经人工复核为真**的 `PRUNE`；同时对虚构键不得给出 `PRUNE`（当前已满足）。
+
+#### P0-4 · F5 `from_json` 仍未拆
+
+```sql
+from_json(e.payload,'struct<k1:string,k2:string>')
+→ k1=UNKNOWN, k2=UNKNOWN
+```
+
+schema 字符串里的键集合是确定的，属可拆形态。
+
+#### P0-1 两套结论口径并存（未修）
+
+同一请求同时返回 `review.candidate_assessment` 与 `pruning.entries`，且结论词汇不同：
+
+```
+review : k1=OBSERVED, k2=NOT_OBSERVED_NEEDS_VALIDATION
+pruning: k1=KEEP,     k2=PRUNE
+```
+
+改法见 §3（单一结论源 + `superseded_by` + 冲突降级 `UNKNOWN`）。
+
+#### P0-2 前端未接新结论（未修）
+
+`grep -rn "pruning_targets" frontend/src` → **0 命中**。后端 `pruning_targets` 已定义（`subfield_controller.py:43/61`），前端不发该字段。
+
+**影响**：用户在页面拿不到 `KEEP/PRUNE/UNKNOWN`，这次修复对用户可见收益为 0。成本估算见 §5（约 2.5 人日）。
+
+#### P0-3 `inventory_complete` 假报完整（未修）
+
+| 请求 | `inventory_complete` | `note` |
+|---|---|---|
+| 无键目录、不传 paths | `false` | 「只检查了从 SQL 查到的键…」✅ |
+| **无键目录、显式传 paths** | **`true`** | **`null`** ❌ |
+| 有键目录（`json_paths`） | `true` | `null` ✅ |
+
+**危害**：下游脚本信任该字段时，会把"没点名"的键当成不存在。**这是唯一能直接导致误删的一条。**
+
+改法见 §4（无目录时不得为 true；为 false 时 `PRUNE` 必须降级 `UNKNOWN`）。
+
+#### P0-6 `UNKNOWN` 无缺口清单（未修）
+
+`pruning.entries[]` 字段为 `source/column/path/status/reason/evidence`，**无 `gaps`**。`UNKNOWN` 的 reason 仍是两类泛化话术，无法回答"补什么能变可判"。
+
+改法见 §4（`gaps` 枚举：`NO_KEY_INVENTORY / WHOLE_UDF_UNRESOLVED / DOWNSTREAM_NOT_TRACED / DYNAMIC_PATH`）。
+
+### 7.5 状态汇总
+
+| 编号 | 状态 | 优先级 |
+|---|---|---|
+| P0-4R 真实语料 PRUNE 不可达 | ⬜ OPEN | **P0** |
+| P0-3 `inventory_complete` 假报 | ⬜ OPEN | **P0**（唯一可致误删） |
+| P0-1 两套口径并存 | ⬜ OPEN | P0 |
+| P0-4 F5 `from_json` | ⬜ OPEN | P1 |
+| P0-2 前端未接 | ⬜ OPEN | P1（成本 2.5 人日） |
+| P0-6 `gaps` 缺失 | ⬜ OPEN | P1 |
+| P0-5 三个红测 | ✅ CLOSED | — |
+| P0-4 F3 构造函数 | ✅ CLOSED | — |
+| P0-4 F4 `json_tuple` | ✅ CLOSED | — |
+
+### 7.6 复现
+
+| 项 | 值 |
+|---|---|
+| 引擎 | `/tmp/wtdev2b`（`61e75ef`）+ `/tmp/venv1126` |
+| 脚本 | `/tmp/dev2b_score.py`（准召）、`/tmp/dev2b_detail.py`（召回缺口 + 虚构键）、`/tmp/dev2b_check.py`（P0 逐条） |
+| 测试 | `996 passed, 0 failed`（`SQL_LINEAGE_DB` 必须指向可写路径，否则 collection 阶段即报错） |
