@@ -52,9 +52,10 @@ class PruningTarget(BaseModel):
 class SubfieldRequest(BaseModel):
     mode: Literal["analyze"] = "analyze"
     sql: str = Field(min_length=1, max_length=MAX_PRUNING_SQL_CHARS, description=(
-        "SQL over 64 Ki characters requires pruning_targets and returns only pruning results."
+        "SQL over 64 Ki characters requires pruning_targets (pruning only) or allow_long_reads (ordinary reads only)."
     ))
     dialect: Literal["hive", "spark"] = "spark"
+    allow_long_reads: bool = False
     source_schemas: dict[str, SourceSchema] | None = None
     template_render_context: SkipValidation[dict | None] = None
     function_binding_receipt_id: SkipValidation[str | None] = None
@@ -69,7 +70,8 @@ class SubfieldRequest(BaseModel):
     def validate_sql_budget(cls, value):
         if isinstance(value, dict) and value.get("mode", "analyze") == "analyze":
             sql = value.get("sql")
-            limit = MAX_SQL_CHARS if value.get("pruning_targets") is None else MAX_PRUNING_SQL_CHARS
+            widened = value.get("pruning_targets") is not None or value.get("allow_long_reads") is True
+            limit = MAX_PRUNING_SQL_CHARS if widened else MAX_SQL_CHARS
             if isinstance(sql, str) and len(sql) > limit:
                 # Preserve the field error without echoing hundreds of KiB of SQL or the request body.
                 raise HTTPException(status_code=422, detail=[{
@@ -150,17 +152,21 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
 
     schemas = {relation: schema.model_dump(exclude={"json_paths"}, exclude_none=True)
                for relation, schema in (request.source_schemas or {}).items()}
-    # The legacy mention-level analyzer keeps its existing admission budget.
+    # Long ordinary reads are explicit; keep long pruning and the default API unchanged.
     if len(request.sql) > MAX_SQL_CHARS:
-        if (not request.pruning_targets or request.protected_outputs is not None
-                or request.candidate_keys is not None or request.include_two_step_evidence
-                or request.function_binding_receipt_id is not None
-                or request.template_render_context is not None):
-            raise HTTPException(status_code=422, detail={
-                "code": "LONG_SQL_PRUNING_ONLY",
-                "message": "长 SQL 只支持亚字段剪枝请求，并且至少需要一个待检查的 JSON 列。",
-            })
-        return {"pruning": _pruning_result(request, schemas, [])}
+        has_review_options = (request.protected_outputs is not None
+                              or request.candidate_keys is not None or request.include_two_step_evidence
+                              or request.function_binding_receipt_id is not None
+                              or request.template_render_context is not None)
+        ordinary_long_read = (request.allow_long_reads and request.pruning_targets is None
+                              and not has_review_options and request.udf_sql is None)
+        if not ordinary_long_read:
+            if not request.pruning_targets or has_review_options:
+                raise HTTPException(status_code=422, detail={
+                    "code": "LONG_SQL_PRUNING_ONLY",
+                    "message": "长 SQL 请指定剪枝目标，或单独开启 allow_long_reads 读取。",
+                })
+            return {"pruning": _pruning_result(request, schemas, [])}
 
     reviewing = request.protected_outputs is not None or request.candidate_keys is not None
     scope_enabled = (request.dialect == "spark" and http_request is not None
