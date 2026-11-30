@@ -35,6 +35,8 @@ it('keeps partial facts, selected output proof and the explicit key decision ind
   expect(await screen.findByText(/已看到部分证据，但分析尚未完成/)).toBeVisible();
   expect(summary().getByText(/动态.*路径.*未绑定.*不透明/)).toBeVisible();
   expect(summary().getByText('1 条 JSON 路径')).toBeVisible();
+  expect(summary().getByText('已找到读取：', { exact: false })).toBeVisible();
+  expect(summary().getByText(/SQL 分析待确认项/)).toBeVisible();
   expect(summary().queryByText(/所选输出：普通路径证明未完成/)).not.toBeInTheDocument();
   check();
   expect(await summary().findByText('所选输出：普通路径证明未完成')).toBeVisible();

@@ -208,10 +208,41 @@ def _has_inventory(inventories, source, column):
 _INCOMPLETE_REASON = "没有完整追清最终结果的来源，不能确认可剪。"
 
 
-def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=_INCOMPLETE_REASON):
+_GAP_FROM_EVIDENCE = {
+    "dynamic_json_key": "DYNAMIC_PATH",
+    "wildcard_result_shape": "JSON_SHAPE_UNVERIFIED",
+    "json_text_coercion": "JSON_SHAPE_UNVERIFIED",
+    "json_conversion": "JSON_SHAPE_UNVERIFIED",
+    "unresolved_source_namespace": "SOURCE_BINDING_UNRESOLVED",
+    "unqualified_source": "SOURCE_BINDING_UNRESOLVED",
+    "unresolved_result_column": "SOURCE_BINDING_UNRESOLVED",
+    "source_not_bound_in_result": "SOURCE_BINDING_UNRESOLVED",
+    "ambiguous_relation_scope": "SOURCE_BINDING_UNRESOLVED",
+    "unbound_output_slot": "OUTPUT_SLOT_UNRESOLVED",
+    "unsupported_output_statement": "OUTPUT_STATEMENT_UNSUPPORTED",
+    "unbound_generator_argument_query": "SUBQUERY_SOURCE_UNRESOLVED",
+    CONDITIONAL_VIEW_GAP: "ACTIVE_VIEW_DEFINITION_UNVERIFIED",
+    TEMP_VIEW_REBIND_GAP: "TEMP_VIEW_BINDING_UNVERIFIED",
+    SPARK_QUOTED_VALUE_GAP: "SESSION_SETTING_UNVERIFIED",
+    JSON_TUPLE_ESCAPE_GAP: "PATH_LITERAL_UNVERIFIED",
+    HIVE_LITERAL_GAP: "PATH_LITERAL_UNVERIFIED",
+    SPARK_LITERAL_GAP: "PATH_LITERAL_UNVERIFIED",
+}
+
+
+def _evidence_gap_codes(gaps, opaque):
+    codes = {_GAP_FROM_EVIDENCE[reason] for row in gaps
+             if (reason := row.get("reason")) in _GAP_FROM_EVIDENCE}
+    if any(row["path"] in opaque for row in gaps):
+        codes.add("WHOLE_UDF_UNRESOLVED")
+    return sorted(codes) if codes else ["SQL_VALUE_DEPENDENCY_UNVERIFIED"]
+
+
+def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=_INCOMPLETE_REASON,
+                        has_unresolved_settings=False):
     candidate = decode_candidate(path)
     if candidate is None:
-        return "UNKNOWN", "无法识别这条 JSON 路径，请使用具体的键名或数组下标。", []
+        return "UNKNOWN", "无法识别这条 JSON 路径，请使用具体的键名或数组下标。", [], ["INVALID_CANDIDATE_PATH"]
     presence = [r for r in demands["reads"] if candidate and r.get("root_null_test")]
     reads = [r for r in demands["reads"] if _interferes(candidate, r["path"])
              and not (candidate and r.get("root_null_test"))]
@@ -219,7 +250,7 @@ def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=
         reason = ("最终结果或决定结果的条件读取了整段 JSON，不能只保留其中几个键。"
                   if any(not r["path"] for r in reads)
                   else "这个路径会影响最终返回的值，或影响哪些记录进入最终结果。")
-        return "KEEP", reason, reads
+        return "KEEP", reason, reads, []
     if JSON_REPARSE not in candidate:
         # Preserve historical KEEP for an ordinary path that matches the
         # reparsed read if its carrier is a native object, without publishing
@@ -227,43 +258,46 @@ def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=
         overlaps = [r for r in demands["reads"] if JSON_REPARSE in r["path"]
                     and _interferes(candidate, _without_reparse(r["path"]))]
         if overlaps:
-            return "KEEP", "普通路径可能对应再次解析后读取的成员，不能确认可剪。", overlaps
+            return "KEEP", "普通路径可能对应再次解析后读取的成员，不能确认可剪。", overlaps, []
     uncertain_shape = [r for r in demands["reads"] if _crosses_reparse_boundary(candidate, r["path"])]
     if uncertain_shape:
-        return "UNKNOWN", "无法确认普通对象路径与再次解析路径是否指向同一成员。", uncertain_shape
+        return "UNKNOWN", "无法确认普通对象路径与再次解析路径是否指向同一成员。", uncertain_shape, ["JSON_SHAPE_UNVERIFIED"]
     gaps = [r for r in demands["gaps"] if _interferes(candidate, r["path"])
             or _crosses_reparse_boundary(candidate, r["path"])]
     if gaps:
         # A merely overlapping path (parent, shifted index or an uncertain
         # reparse) does not establish the candidate's actual argument site.
-        site = demands.get("opaque_inputs", {}).get(candidate)
+        opaque = demands.get("opaque_inputs", {})
+        codes = _evidence_gap_codes(gaps, opaque)
+        site = opaque.get(candidate)
         if site is not None and any(r["path"] == candidate for r in gaps):
             name, line, argument = site
             reason = (f"在原 SQL 第 {line} 行，{name} 的第 {argument} 个实参能追到这条 JSON 路径；"
                       "缺少同版本函数怎样使用该参数的说明，不能确认可剪。")
-            return "UNKNOWN", reason, gaps
+            return "UNKNOWN", reason, gaps, codes
         if any(gap.get("reason") == CONDITIONAL_VIEW_GAP for gap in gaps):
-            return "UNKNOWN", "这条 SQL 可能沿用已有视图；不知道当时生效的视图定义，不能确认可剪。", gaps
+            return "UNKNOWN", "这条 SQL 可能沿用已有视图；不知道当时生效的视图定义，不能确认可剪。", gaps, codes
         if any(gap.get("reason") == TEMP_VIEW_REBIND_GAP for gap in gaps):
-            return "UNKNOWN", "Spark 临时视图的读取时机或名称大小写可能让它读取不同的定义，不能确认可剪。", gaps
+            return "UNKNOWN", "Spark 临时视图的读取时机或名称大小写可能让它读取不同的定义，不能确认可剪。", gaps, codes
         if any(gap.get("reason") == SPARK_QUOTED_VALUE_GAP for gap in gaps):
-            return "UNKNOWN", "Spark 的双引号可能引用列，而非普通字符串；未确认会话设置，不能确认可剪。", gaps
+            return "UNKNOWN", "Spark 的双引号可能引用列，而非普通字符串；未确认会话设置，不能确认可剪。", gaps, codes
         if any(gap.get("reason") == JSON_TUPLE_ESCAPE_GAP for gap in gaps):
-            return "UNKNOWN", "Spark 可能保留或去掉键名里的反斜杠，两种键名都不能确认可剪。", gaps
+            return "UNKNOWN", "Spark 可能保留或去掉键名里的反斜杠，两种键名都不能确认可剪。", gaps, codes
         for code, engine in ((HIVE_LITERAL_GAP, "Hive"), (SPARK_LITERAL_GAP, "Spark")):
             if any(gap.get("reason") == code for gap in gaps):
-                return "UNKNOWN", f"{engine} 路径有一部分无法精确定位；这段 JSON 仍可能影响结果，不能确认可剪。", gaps
-        return "UNKNOWN", "这个路径可能被尚未解析清楚的 SQL 或函数使用，不能确认可剪。", gaps
+                return "UNKNOWN", f"{engine} 路径有一部分无法精确定位；这段 JSON 仍可能影响结果，不能确认可剪。", gaps, codes
+        return "UNKNOWN", "这个路径可能被尚未解析清楚的 SQL 或函数使用，不能确认可剪。", gaps, codes
     if hive:
         projected = [r for r in (*demands["reads"], *demands["gaps"])
                      if _overlaps_hive_projection(candidate, r)]
         if projected:
-            return "UNKNOWN", "该路径可能为 Hive 数组的隐式成员投影提供值，无法确认可剪。", projected
+            return "UNKNOWN", "该路径可能为 Hive 数组的隐式成员投影提供值，无法确认可剪。", projected, ["JSON_SHAPE_UNVERIFIED"]
     if not parsed or not demands["complete"]:
-        return "UNKNOWN", incomplete_reason, []
+        missing = "SESSION_SETTING_UNVERIFIED" if has_unresolved_settings else "ANALYSIS_INCOMPLETE"
+        return "UNKNOWN", incomplete_reason, [], [missing]
     if presence:
-        return "PRUNE", "SQL 会检查这列是否为 NULL，但不用这个键。只删键并保留外层 JSON，不影响结果。", presence
-    return "PRUNE", "沿最终结果往回追，没有发现该路径会影响返回值或返回的记录。", []
+        return "PRUNE", "SQL 会检查这列是否为 NULL，但不用这个键。只删键并保留外层 JSON，不影响结果。", presence, []
+    return "PRUNE", "沿最终结果往回追，没有发现该路径会影响返回值或返回的记录。", [], []
 
 
 def _detail(record):
@@ -377,10 +411,10 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
                           "inventory_complete": inventory_complete, "explicit_paths": explicit,
                           "decision_scope": scope, "note": note})
         for path in candidates:
-            status, reason, evidence = _candidate_decision(
+            status, reason, evidence, gaps = _candidate_decision(
                 path, demands, complete, hive=hive, incomplete_reason=incomplete_reason,
+                has_unresolved_settings=bool(unresolved_settings),
             )
-            gaps = []
             requires_catalog = require_complete_key_inventory or not explicit
             if status == "PRUNE" and requires_catalog:
                 if not inventory_complete:

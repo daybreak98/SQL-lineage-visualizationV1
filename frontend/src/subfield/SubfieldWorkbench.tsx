@@ -688,7 +688,7 @@ export default function SubfieldWorkbench() {
         {pathProof && <p role="status">所选输出：{pathProof}</p>}
         {unionDiagnostics.length > 0 && <p className="j-scope">集合类型转换未核验：{unionDiagnostics.length} 条路径诊断不计为物理读取。</p>}
         {reasons.length > 0 && <p className="j-scope">已知限制：{reasons.join('；')}。</p>}
-        {task.observed.length > 0 && <p className="j-scope">已有证据：<strong>{task.observed.length} 条 JSON 路径</strong>
+        {task.observed.length > 0 && <p className="j-scope">已找到读取：<strong>{task.observed.length} 条 JSON 路径</strong>
           {task.outputs.length > 0 && <> · 路径概览关联 <strong>{task.outputs.length} 个不同的下游输出</strong></>}。</p>}
         {result.coverage?.partial && <p className="j-scope">本次只分析了可恢复的语句。</p>}
         <p className="j-scope"><strong>SQL 分析待确认项：{unknownCount ?? '未提供'}</strong> · 仅统计本次 SQL 的静态解析与绑定记录</p>

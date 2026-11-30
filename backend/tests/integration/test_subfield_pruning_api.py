@@ -29,6 +29,7 @@ def test_protect_final_values_and_filters_but_not_an_unused_cte_projection():
         ("payload", "$.item.id"): "KEEP", ("payload", "$.country"): "KEEP",
         ("payload", "$.unused"): "PRUNE", ("payload", "$.item.color"): "PRUNE",
     }
+    assert all("gaps" not in row for row in result["entries"])
 
 
 def test_dynamic_path_does_not_hide_a_known_read_or_block_another_column():
@@ -42,6 +43,9 @@ def test_dynamic_path_does_not_hide_a_known_read_or_block_another_column():
         ("payload", "$.id"): "KEEP", ("payload", "$.maybe"): "UNKNOWN",
         ("details", "$.shown"): "KEEP", ("details", "$.unused"): "PRUNE",
     }
+    pending, = (row for row in result["entries"] if row["status"] == "UNKNOWN")
+    assert pending["gaps"] == ["DYNAMIC_PATH"]
+    assert pending["evidence"][0]["reason"] == "dynamic_json_key"
 
 
 def test_omitted_paths_use_verified_inventory_but_not_unversioned_path_list():

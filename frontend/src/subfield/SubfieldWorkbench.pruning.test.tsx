@@ -50,7 +50,8 @@ it('sends the nested path for the whole SQL, not the selected review scope or a 
     ...analysis, review: oldReview,
     pruning: {
       entries: [{ ...target, path: '$.nested.id', status: 'UNKNOWN', reason: '还缺完整的键目录。',
-        evidence: [], gaps: ['NO_KEY_INVENTORY'], scoped_status: 'PRUNE' }],
+        evidence: [{ path: '$', line: 2, reason: 'dynamic_json_key' }],
+        gaps: ['NO_KEY_INVENTORY', 'DYNAMIC_PATH'], scoped_status: 'PRUNE' }],
       targets: [{ ...target, decision_scope: 'EXPLICIT_PATHS', inventory_complete: false, note: '只检查了点名路径。' }],
     },
   });
@@ -64,6 +65,8 @@ it('sends the nested path for the whole SQL, not the selected review scope or a 
   expect(result.getByText('不确定')).toBeInTheDocument();
   expect(result.getByText('还缺完整的键目录。')).toBeInTheDocument();
   expect(result.getByText(/缺少完整 JSON 键清单/)).toBeInTheDocument();
+  expect(result.getByText(/JSON 路径要到运行时才能确定/)).toBeInTheDocument();
+  expect(result.getByRole('list', { name: '待核对的 SQL 位置' })).toHaveTextContent('SQL 第 2 行');
   expect(result.getByText(/只检查了点名路径/)).toBeInTheDocument();
   expect(result.getByText(/检查范围：点名路径/)).toBeInTheDocument();
   expect(result.queryByText('可剪', { exact: true })).not.toBeInTheDocument();

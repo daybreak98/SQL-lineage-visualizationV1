@@ -32,7 +32,7 @@ $result.pruning.entries | Select-Object path, status, reason
 | `$.country` | `KEEP` · 不可剪 | 虽未输出，但决定哪些记录进入结果。 |
 | `$.debug` | `PRUNE` · 可剪 | 中间算过，最终输出和筛选都没用它。 |
 
-逐条结果见 `pruning.entries`，包含 `status`、`reason`，有可定位证据时还包含 `evidence` 里的路径和原 SQL 行号。第三种结果 `UNKNOWN` 表示当前证据不足，**不要删**。如果某条路径有独立证据表明确实影响结果，即使其他部分还有未知，它仍可判为 `KEEP`。
+逐条结果见 `pruning.entries`，包含 `status`、`reason`，有可定位证据时还包含 `evidence` 里的路径和原 SQL 行号。第三种结果 `UNKNOWN` 表示当前证据不足，**不要删**。 `gaps` 列出待补的信息，例如 `DYNAMIC_PATH` 要确认运行时实际取哪些键；待核对的 SQL 行不等于已确认的读取。如果某条路径有独立证据表明确实影响结果，即使其他部分还有未知，它仍可判为 `KEEP`。
 
 ### 多项任务导出文件：按任务批量分析
 
