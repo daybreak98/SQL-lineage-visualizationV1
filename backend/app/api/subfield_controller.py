@@ -56,6 +56,7 @@ class SubfieldRequest(BaseModel):
     ))
     dialect: Literal["hive", "spark"] = "spark"
     allow_long_reads: bool = False
+    require_complete_key_inventory: bool = False
     source_schemas: dict[str, SourceSchema] | None = None
     template_render_context: SkipValidation[dict | None] = None
     function_binding_receipt_id: SkipValidation[str | None] = None
@@ -140,6 +141,7 @@ def _pruning_result(request: SubfieldRequest, schemas: dict, uses: list) -> dict
     return assess_pruning(
         request.sql, request.dialect, [target.model_dump() for target in request.pruning_targets or []],
         schemas, inventories, uses, udf_sql=request.udf_sql,
+        require_complete_key_inventory=request.require_complete_key_inventory,
     )
 
 

@@ -149,7 +149,8 @@ def physical_extracts(facts):
 @pytest.mark.parametrize("dialect", ["hive", "spark"])
 def test_raw_union_with_two_same_version_string_columns(dialect):
     facts = analyze(RAW_UNION, dialect, source_schemas={"db.a": source_schema(), "db.b": source_schema("string")},
-                    pruning_targets=[{"source": "db.a", "column": "p", "paths": ["$.spare"]}])
+                    pruning_targets=[{"source": "db.a", "column": "p", "paths": ["$.spare"]}],
+                    require_complete_key_inventory=True)
     expected = {("db.a", "p", "$.k"), ("db.b", "p", "$.k")}
     assert physical_extracts(facts) == expected
     assert {(row["source"], row["column"], row["path"]) for row in output(facts, "picked")["inputs"]} == expected

@@ -55,6 +55,13 @@ $result.pruning.entries | Select-Object path, status, reason
 最多 524,288 字符，保留原 SQL、语句顺序与证据行号，不按分号拆任务。
 这个选项不做正式剪枝，不与剪枝目标、评审或模板/UDF 回执合用；其余调用照旧。
 
+### 点名的键和整列键清单
+
+- 在 `pruning_targets[].paths` 点名时，只对这些路径给结论；`decision_scope=EXPLICIT_PATHS` 不代表整列已检查。
+- 不点名时，提供同版本的物理列和键清单，带 `complete: true`、`version` 和 `evidence`。没有完整清单只列已找到的键，不给这些自动候选「可剪」。
+- 如果调用流程要求**未核对完整目录就不给任何可剪结论**，在请求加 `"require_complete_key_inventory": true`。缺目录时，原本可剪的点名键也返回 `UNKNOWN`；已证必保的键不受影响。
+- `inventory_complete` 只表示提交并核对了完整清单，不能因为传了几个待查键就显示为真。
+
 ## 2. 实际任务要给哪些材料
 
 - **SQL 和方言**：传原样完整任务，保留前置临时视图、宏和执行设置，并按实际环境选 `spark` 或 `hive`。

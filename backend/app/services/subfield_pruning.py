@@ -1,5 +1,6 @@
 """Decide JSON deletion against the final result, not against all SQL mentions."""
 
+from bisect import bisect_left
 from collections.abc import Mapping
 import json
 import re
@@ -287,7 +288,41 @@ def _observed_reparse_carriers(reads):
                 yield spelling
 
 
-def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping, uses, *, udf_sql=None):
+def _key_inventory(schemas, inventories, source, column):
+    declarations = [paths for table, columns in inventories.items()
+                    if _same_name(table, source) and isinstance(columns, Mapping)
+                    for name, paths in columns.items() if _same_name(name, column)]
+    paths = [path for items in declarations if isinstance(items, (list, tuple))
+             for path in items if isinstance(path, str)]
+    if not declarations:
+        return paths, None, "未提供这个 JSON 列的键目录", False
+    same_table = [spec for name, spec in schemas.items() if _same_name(name, source)]
+    if len(declarations) != 1 or len(same_table) != 1:
+        return paths, None, "无法唯一核对这个 JSON 列的键目录及其来源", True
+    spec = same_table[0]
+    if not isinstance(spec, Mapping) or spec.get("complete") is not True:
+        return paths, None, "这个 JSON 列的键目录未声明完整", True
+    if not all(isinstance(spec.get(field), str) and spec[field].strip() for field in ("version", "evidence")):
+        return paths, None, "这个 JSON 列的键目录缺少版本或来源", True
+    columns = spec.get("columns")
+    if not isinstance(columns, (list, tuple)) or not any(_same_name(name, column) for name in columns):
+        return paths, None, "完整列目录没有列出待查的 JSON 列", True
+    catalog = declarations[0]
+    typed = [decode_candidate(path) for path in paths]
+    if not isinstance(catalog, (list, tuple)) or len(paths) != len(catalog) or any(p is None for p in typed):
+        return paths, None, "这个 JSON 列的键目录含无法识别的路径", True
+    return paths, sorted(set(typed)), None, True
+
+
+def _catalog_contains(catalog, candidate):
+    # A listed subfield is also evidence of its typed parent. In a sorted
+    # catalog, these descendants are adjacent; no need to expand every prefix.
+    first = bisect_left(catalog, candidate)
+    return first < len(catalog) and catalog[first][:len(candidate)] == candidate
+
+
+def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping, uses, *, udf_sql=None,
+                   require_complete_key_inventory=False):
     unresolved_settings = []
     parsed_statements, complete = parse_result_statements(
         sql, dialect, udf_sql=udf_sql, unresolved_settings=unresolved_settings,
@@ -303,7 +338,11 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
         demands = collect_result_demands(parsed_statements, source, column, source_schemas=schemas,
                                          script_complete=complete, spark=dialect.lower() == "spark")
         candidates = target.get("paths")
-        has_inventory = candidates is not None or _has_inventory(inventories, source, column)
+        explicit = candidates is not None
+        # The supplied path scope and verified full inventory are independent.
+        _, catalog, missing_inventory, _ = _key_inventory(schemas, inventories, source, column)
+        inventory_complete = catalog is not None
+        has_candidate_list = explicit or _has_inventory(inventories, source, column)
         if candidates is None:
             observed_paths = [*demands["reads"], *(gap for gap in demands["gaps"]
                                                    if gap.get("reason") in {
@@ -320,7 +359,7 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
                   and decode_candidate(path) is not None),
             ]
         candidates = list(dict.fromkeys(candidates))
-        if not has_inventory and len(candidates) < _MAX_AUTO_PRUNING_PATHS:
+        if not has_candidate_list and len(candidates) < _MAX_AUTO_PRUNING_PATHS:
             seen = set(candidates)
             for path in _observed_reparse_carriers(demands["reads"]):
                 if path not in seen:
@@ -328,13 +367,29 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
                     candidates.append(path)
                     if len(candidates) >= _MAX_AUTO_PRUNING_PATHS:
                         break
+        scope = ("EXPLICIT_PATHS" if explicit else
+                 "COMPLETE_KEY_INVENTORY" if inventory_complete else "OBSERVED_PATHS")
+        if explicit:
+            note = "只判断点名路径，不代表整列键都已检查。"
+        else:
+            note = None if inventory_complete else f"{missing_inventory}；只列能找到的键，不能代替整列检查。"
         summaries.append({"source": source, "column": column, "candidate_count": len(candidates),
-                          "inventory_complete": has_inventory,
-                          "note": None if has_inventory else "只检查了从 SQL 查到的键；没有 JSON 键清单可核对。"})
+                          "inventory_complete": inventory_complete, "explicit_paths": explicit,
+                          "decision_scope": scope, "note": note})
         for path in candidates:
             status, reason, evidence = _candidate_decision(
                 path, demands, complete, hive=hive, incomplete_reason=incomplete_reason,
             )
+            gaps = []
+            requires_catalog = require_complete_key_inventory or not explicit
+            if status == "PRUNE" and requires_catalog:
+                if not inventory_complete:
+                    status, reason = "UNKNOWN", f"{missing_inventory}，不能确认可剪。"
+                    gaps.append("NO_KEY_INVENTORY")
+                elif not (typed := decode_candidate(path)) or not _catalog_contains(catalog, typed):
+                    status, reason = "UNKNOWN", "这个路径不在已核对的键目录中，不能确认可剪。"
+                    gaps.append("PATH_NOT_IN_KEY_INVENTORY")
             rows.append({"source": source, "column": column, "path": path, "status": status,
-                         "reason": reason, "evidence": [_detail(r) for r in evidence[:5]]})
+                         "reason": reason, "evidence": [_detail(r) for r in evidence[:5]],
+                         **({"gaps": gaps} if gaps else {})})
     return {"entries": rows, "targets": summaries}

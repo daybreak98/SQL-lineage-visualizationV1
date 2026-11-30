@@ -44,15 +44,17 @@ def test_dynamic_path_does_not_hide_a_known_read_or_block_another_column():
     }
 
 
-def test_omitted_paths_use_the_supplied_json_inventory():
-    result = run("SELECT get_json_object(e.payload,'$.id') AS id FROM events e",
-        [{"source": "events", "column": "payload"}], source_schemas={
-            "events": {"columns": ["payload"], "complete": True,
-                       "json_paths": {"payload": ["$.id", "$.debug"]}},
-        })
+def test_omitted_paths_use_verified_inventory_but_not_unversioned_path_list():
+    sql = "SELECT get_json_object(e.payload,'$.id') AS id FROM events e"
+    target = [{"source": "events", "column": "payload"}]
+    paths = {"columns": ["payload"], "complete": True, "json_paths": {"payload": ["$.id", "$.debug"]}}
+    partial = run(sql, target, source_schemas={"events": paths})
+    assert verdicts(partial) == {("payload", "$.id"): "KEEP", ("payload", "$.debug"): "UNKNOWN"}
+    assert partial["targets"][0]["inventory_complete"] is False
+    result = run(sql, target, source_schemas={"events": {
+        **paths, "version": "fixture-v1", "evidence": "verified fixture catalog"}})
     assert verdicts(result) == {("payload", "$.id"): "KEEP", ("payload", "$.debug"): "PRUNE"}
     assert result["targets"][0]["inventory_complete"] is True
-
 
 def test_without_a_json_inventory_expose_all_known_paths_not_an_all_keys_claim():
     result = run("SELECT get_json_object(e.payload,'$.id') AS id FROM events e",
