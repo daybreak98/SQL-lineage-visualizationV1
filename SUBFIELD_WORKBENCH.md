@@ -1,6 +1,6 @@
 # 亚字段血缘解析
 
-在主工作台左侧打开「亚字段血缘解析」。也可直接访问 [`/?view=subfield`](http://127.0.0.1:5173/?view=subfield)；旧 `/subfield.html` 仍会跳转到该模块。
+主工作台左侧「亚字段血缘解析」及旧 `/subfield.html` 默认打开[简版查询](http://127.0.0.1:5173/?view=subfield)。本文的图和原文证据操作请打开[完整工作台](http://127.0.0.1:5173/?view=subfield&details=1)。
 
 ## 本地运行
 

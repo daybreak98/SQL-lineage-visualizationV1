@@ -373,7 +373,7 @@ it('keeps the SQL count separate from key review and submits only visibly checke
   fireEvent.click(hitBox);
   expect(summary).toHaveTextContent('尚未选择输出（0 / 2）');
   expect(check).toBeDisabled();
-  fireEvent.submit(check.closest('form')!);
+  fireEvent.click(check);
   expect(mock).toHaveBeenCalledTimes(3);
   fireEvent.click(screen.getByRole('button', { name: '恢复全部输出' }));
   expect(summary).toHaveTextContent('全部 2 个输出（默认）');

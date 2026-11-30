@@ -10,7 +10,10 @@
 ./tools/Start-SubfieldWorkbench.ps1 -Install
 ```
 
-已安装依赖时可省略 `-Install`。打开 [亚字段血缘解析](http://127.0.0.1:5173/?view=subfield) 可以看血缘和原文证据。**要逐条获得「能否剪」的判断，用下面的 API**；页面里的「剪枝评审」和 API 返回的三态结论不是同一份结果。
+已安装依赖时可省略 `-Install`。打开 [亚字段血缘查询](http://127.0.0.1:5173/?view=subfield)，粘贴 ETL SQL、填写物理表和 JSON 字段，点击「查询」就能复制不可剪的亚字段及本次结果。想核对某一个键，在「待判定亚字段」填入路径；知道 UDF 用到了哪些输入时，可展开「UDF 字段」补充函数名、调用时的字段名及每行一个的亚字段路径。
+判定覆盖率是本次已识别的候选中能给出确定判断的比例；没有人工标注时召回率显示「未评测」。原工作台可用 `?view=subfield&details=1` 打开。
+
+同样的单键/多键判定也可直接调用 API。若要补 UDF 读取信息，可附 `"udf_field_usage": [{"name":"vendor.derive", "field":"payload", "paths":["$.item.id"]}]`。这里只补已知的读取，不会把未填写的键视为可剪。
 
 ```powershell
 $body = @'

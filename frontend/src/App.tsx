@@ -29,6 +29,7 @@ import {
 } from './workbench/state';
 
 const SubfieldWorkbench = lazy(() => import('./subfield/SubfieldWorkbench'));
+const RequiredSubfieldsPage = lazy(() => import('./subfield/RequiredSubfieldsPage'));
 
 function readView(): WorkbenchView {
   const view = new URLSearchParams(window.location.search).get('view');
@@ -198,7 +199,7 @@ export default function App() {
           {hasOpenedSubfield && (
             <div className="subfield-pane" hidden={!isSubfield}>
               <Suspense fallback={<p role="status">正在加载亚字段血缘解析…</p>}>
-                <SubfieldWorkbench />
+                {new URLSearchParams(window.location.search).get('details') === '1' ? <SubfieldWorkbench /> : <RequiredSubfieldsPage />}
               </Suspense>
             </div>
           )}

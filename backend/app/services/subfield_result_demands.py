@@ -280,7 +280,7 @@ def _result_scopes(root):
 
 
 class _Walker:
-    def __init__(self, source, column, schemas, exact_temp_names=()):
+    def __init__(self, source, column, schemas, exact_temp_names=(), udf_fields=()):
         self.target, self.column = _name(source), _name(column)
         self.schemas, self.schema_spellings = {}, {}
         for table, spec in (schemas or {}).items():
@@ -310,6 +310,8 @@ class _Walker:
         # member lookup and reparse checks need the original anchor and tags.
         self.opaque_inputs = {}
         self._active_opaque_input = None
+        self.udf_fields = udf_fields
+        self.udf_field_sites = set()
 
     @contextmanager
     def _at_opaque_input(self, located):
@@ -462,6 +464,33 @@ class _Walker:
             return False
         finally:
             self.binding.remove(key)
+
+    def exact_udf_column(self, scope, node):
+        """Bind a plain argument through unique, whole-column projection aliases."""
+        for _ in range(32):
+            node = plain(node)
+            if not isinstance(node, exp.Column) or node.is_star or node.db or node.catalog:
+                return False
+            name = _name(node.name)
+            sources = self.sources(scope)
+            if node.table:
+                relation = sources.get(_name(node.table))
+            else:
+                choices = [rel for rel in sources.values() if self.can_bind(rel, name) is not False]
+                relation = choices[0] if len(choices) == 1 else None
+            if isinstance(relation, exp.Table):
+                columns, complete = self.schemas.get(_table(relation), (set(), False))
+                return (name == self.column and _table_parts(relation) == tuple(self.target.split("."))
+                        and self.target_match(relation) == 1 and not relation.alias_column_names
+                        and (not complete or name in columns))
+            if (not isinstance(relation, Scope) or type(relation.expression) is not exp.Select
+                    or relation.outer_columns or any(p.is_star for p in relation.expression.selects)):
+                return False
+            choices = [p for p in relation.expression.selects if _name(p.alias_or_name) == name]
+            if len(choices) != 1:
+                return False
+            scope, node = relation, choices[0]
+        return False
 
     def relation(self, relation, slot, path, mode, evidence, reason):
         if isinstance(relation, Scope):
@@ -1289,6 +1318,14 @@ class _Walker:
                 mode = "opaque" if mode != "gap" else mode
             for child in node.iter_expressions():
                 if site and child.arg_key == "expressions" and type(child.index) is int:
+                    carrier = plain(child)
+                    if self.udf_fields and isinstance(carrier, exp.Column):
+                        function, line = site
+                        field = _name(carrier.name)
+                        identity = (function.casefold(), field)
+                        if (identity in self.udf_fields and (carrier.table or not alias_first)
+                                and self.exact_udf_column(scope, carrier)):
+                            self.udf_field_sites.add((*identity, line, child.index + 1))
                     with self._at_opaque_input((*site, child.index + 1, reason)):
                         self.value(child, scope, (), mode, evidence, reason, alias_first)
                 else:
@@ -1339,11 +1376,12 @@ def _spark_view_rebinding(statements):
 
 
 def collect_result_demands(statements, source, column, source_schemas=None,
-                           selected_slots=None, macros=None, *, script_complete=False, spark=False):
+                           selected_slots=None, macros=None, *, script_complete=False, spark=False,
+                           udf_fields=()):
     """Return path-specific definite reads and bounded gaps for a source carrier."""
     def walk(default, exact_names=()):
         return _collect_result_demands(statements, source, column, source_schemas,
-                                       selected_slots, script_complete, spark, default, exact_names)
+                                       selected_slots, script_complete, spark, default, exact_names, udf_fields)
 
     repeated, collisions = _spark_view_rebinding(statements) if spark else (False, ())
     if not repeated and not collisions:
@@ -1371,13 +1409,14 @@ def collect_result_demands(statements, source, column, source_schemas=None,
                 gaps.append(row)
     opaque = {p: loc for p, loc in results[0]["opaque_inputs"].items()
               if all(result["opaque_inputs"].get(p) == loc for result in results[1:])}
+    udf_field_sites = set.intersection(*(r["udf_field_sites"] for r in results))
     return {"reads": reads, "gaps": gaps, "complete": all(result["complete"] for result in results),
-            "opaque_inputs": opaque}
+            "opaque_inputs": opaque, "udf_field_sites": udf_field_sites}
 
 
 def _collect_result_demands(statements, source, column, source_schemas, selected_slots,
-                            script_complete, spark, default_temp_plan, exact_temp_names):
-    walk = _Walker(source, column, source_schemas, exact_temp_names)
+                            script_complete, spark, default_temp_plan, exact_temp_names, udf_fields):
+    walk = _Walker(source, column, source_schemas, exact_temp_names, udf_fields)
     view_times = {}
     roots = []
     bare = None
@@ -1496,4 +1535,4 @@ def _collect_result_demands(statements, source, column, source_schemas, selected
     if not walk.found:
         walk.note((), None, "source_not_bound_in_result", True)
     return {"reads": walk.reads, "gaps": walk.gaps, "complete": walk.found,
-            "opaque_inputs": walk.opaque_inputs}
+            "opaque_inputs": walk.opaque_inputs, "udf_field_sites": walk.udf_field_sites}

@@ -7,7 +7,7 @@ import sqlglot
 from fastapi import APIRouter, HTTPException, Request
 from sqlglot import Dialect
 from sqlglot.tokens import TokenType
-from pydantic import BaseModel, Field, SkipValidation, model_validator
+from pydantic import BaseModel, Field, SkipValidation, field_validator, model_validator
 
 from app.middleware.local_delivery import MAX_SQL_CHARS
 from app.api.subfield_fact_cache import FactCacheRoute, fact_key, read_facts, propose_facts
@@ -51,6 +51,21 @@ class PruningTarget(BaseModel):
     paths: list[Annotated[str, Field(max_length=1024)]] | None = Field(default=None, max_length=5000)
 
 
+class UdfFieldUsage(BaseModel):
+    name: str = Field(min_length=1, max_length=194, description="SQL function name, including any qualifier.")
+    field: str = Field(min_length=1, max_length=128, description="Column name at the SQL argument site.")
+    paths: list[Annotated[str, Field(min_length=2, max_length=1024)]] = Field(max_length=100)
+
+    @field_validator("paths")
+    @classmethod
+    def concrete_paths(cls, paths):
+        from app.services.subfield_pruning import decode_candidate
+
+        if any(decode_candidate(path) is None for path in paths):
+            raise ValueError("Use a concrete JSON path with member names or array indices.")
+        return paths
+
+
 class SubfieldRequest(BaseModel):
     mode: Literal["analyze"] = "analyze"
     sql: str = Field(min_length=1, max_length=MAX_PRUNING_SQL_CHARS, description=(
@@ -67,6 +82,7 @@ class SubfieldRequest(BaseModel):
     candidate_keys: list[CandidateKeys] | None = Field(default=None, max_length=25)
     pruning_targets: list[PruningTarget] | None = Field(default=None, max_length=25)
     udf_sql: str | None = Field(default=None, max_length=MAX_SQL_CHARS)
+    udf_field_usage: list[UdfFieldUsage] | None = Field(default=None, max_length=25)
 
     @model_validator(mode="before")
     @classmethod
@@ -144,6 +160,7 @@ def _pruning_result(request: SubfieldRequest, schemas: dict, uses: list) -> dict
         request.sql, request.dialect, [target.model_dump() for target in request.pruning_targets or []],
         schemas, inventories, uses, udf_sql=request.udf_sql,
         require_complete_key_inventory=request.require_complete_key_inventory,
+        udf_field_usage=[item.model_dump() for item in request.udf_field_usage or ()],
     )
 
 

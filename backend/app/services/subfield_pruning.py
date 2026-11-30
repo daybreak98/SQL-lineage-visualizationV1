@@ -239,7 +239,7 @@ def _evidence_gap_codes(gaps, opaque):
 
 
 def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=_INCOMPLETE_REASON,
-                        has_unresolved_settings=False):
+                        has_unresolved_settings=False, udf_reads=()):
     candidate = decode_candidate(path)
     if candidate is None:
         return "UNKNOWN", "无法识别这条 JSON 路径，请使用具体的键名或数组下标。", [], ["INVALID_CANDIDATE_PATH"]
@@ -251,6 +251,11 @@ def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=
                   if any(not r["path"] for r in reads)
                   else "这个路径会影响最终返回的值，或影响哪些记录进入最终结果。")
         return "KEEP", reason, reads, []
+    # A declaration supports its exact path and parents, not siblings or an
+    # inference of completeness. Existing opaque gaps remain for all other paths.
+    provided = [r for r in udf_reads if r["path"][:len(candidate)] == candidate]
+    if provided:
+        return "KEEP", "按用户提供的 UDF 字段说明保留；未核验线上函数实现。", provided, []
     if JSON_REPARSE not in candidate:
         # Preserve historical KEEP for an ordinary path that matches the
         # reparsed read if its carrier is a native object, without publishing
@@ -356,7 +361,7 @@ def _catalog_contains(catalog, candidate):
 
 
 def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping, uses, *, udf_sql=None,
-                   require_complete_key_inventory=False):
+                    require_complete_key_inventory=False, udf_field_usage=()):
     unresolved_settings = []
     parsed_statements, complete = parse_result_statements(
         sql, dialect, udf_sql=udf_sql, unresolved_settings=unresolved_settings,
@@ -367,10 +372,26 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
         incomplete_reason = f"没有完整追清最终结果的来源。其中，以下 SET 配置对剪枝的影响无法核实：{locations}。不能确认可剪。"
     rows, summaries = [], []
     hive = dialect.lower() == "hive"
+    udf_paths = {}
+    for item in udf_field_usage:
+        if paths := [tokens for path in item["paths"] if (tokens := decode_candidate(path)) is not None]:
+            identity = item["name"].strip().casefold(), item["field"].strip().casefold()
+            udf_paths.setdefault(identity, {}).update(dict.fromkeys(paths))
     for target in targets:
         source, column = target["source"], target["column"]
         demands = collect_result_demands(parsed_statements, source, column, source_schemas=schemas,
-                                         script_complete=complete, spark=dialect.lower() == "spark")
+                                         script_complete=complete, spark=dialect.lower() == "spark",
+                                         udf_fields=udf_paths)
+        first_sites = {}
+        for function, field, line, _ in demands["udf_field_sites"]:
+            identity = function, field
+            first_sites[identity] = min(line, first_sites.get(identity, line))
+        first_lines = {}
+        for identity, line in first_sites.items():
+            for path in udf_paths[identity]:
+                first_lines[path] = min(line, first_lines.get(path, line))
+        udf_reads = [{"path": path, "line": line, "reason": "user_udf_field_usage"}
+                     for path, line in sorted(first_lines.items(), key=lambda item: (item[1], item[0]))]
         candidates = target.get("paths")
         explicit = candidates is not None
         # The supplied path scope and verified full inventory are independent.
@@ -384,6 +405,7 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
                                                    })]
             candidates = [
                 *_known_paths(inventories, source, column),
+                *(render_path(row["path"]) for row in udf_reads),
                 *(u["path"] for u in uses
                   if _same_name(u.get("source"), source) and _same_name(u.get("column"), column)
                   and isinstance(u.get("path"), str) and (typed := decode_candidate(u["path"]))
@@ -413,7 +435,7 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
         for path in candidates:
             status, reason, evidence, gaps = _candidate_decision(
                 path, demands, complete, hive=hive, incomplete_reason=incomplete_reason,
-                has_unresolved_settings=bool(unresolved_settings),
+                has_unresolved_settings=bool(unresolved_settings), udf_reads=udf_reads,
             )
             requires_catalog = require_complete_key_inventory or not explicit
             if status == "PRUNE" and requires_catalog:

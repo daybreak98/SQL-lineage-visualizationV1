@@ -1,0 +1,70 @@
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import { analyzeSubfieldSql } from '../api/client';
+import RequiredSubfieldsPage from './RequiredSubfieldsPage';
+
+vi.mock('../api/client', () => ({ analyzeSubfieldSql: vi.fn() }));
+afterEach(() => vi.mocked(analyzeSubfieldSql).mockReset());
+
+const sql = "SELECT get_json_object(payload, '$.event.id') FROM demo.events";
+const target = { source: 'demo.events', column: 'payload' };
+
+function submit() {
+  fireEvent.change(screen.getByLabelText('ETL SQL'), { target: { value: sql } });
+  fireEvent.change(screen.getByLabelText('表名'), { target: { value: target.source } });
+  fireEvent.change(screen.getByLabelText('JSON 字段'), { target: { value: target.column } });
+  fireEvent.click(screen.getByRole('button', { name: '查询' }));
+}
+
+it('lists only confirmed required paths for the queried field and returns scoped metrics', async () => {
+  vi.mocked(analyzeSubfieldSql).mockResolvedValueOnce({ pruning: { entries: [
+    { ...target, path: '$.event.id', status: 'KEEP', reason: 'internal path evidence' },
+    { ...target, path: '$.event.id', status: 'KEEP' },
+    { ...target, path: '$.unused', status: 'PRUNE' },
+    { ...target, path: '$.maybe', status: 'UNKNOWN' },
+    { source: 'demo.other', column: 'payload', path: '$.elsewhere', status: 'KEEP' },
+  ], targets: [{ ...target, candidate_count: 3 }] } });
+  render(<RequiredSubfieldsPage />);
+  submit();
+  const result = await screen.findByRole('region', { name: '不可剪的亚字段' });
+  expect(analyzeSubfieldSql).toHaveBeenCalledWith({ sql, dialect: 'spark', pruning_targets: [target] });
+  expect(within(result).getByText('$.event.id')).toBeInTheDocument();
+  expect(within(result).queryByText(/unused|maybe|elsewhere|internal path evidence/)).not.toBeInTheDocument();
+  expect(within(result).getByText('66.7%')).toBeInTheDocument();
+  expect(within(result).getByText('2 / 3')).toBeInTheDocument();
+  expect(within(result).getByText('未评测')).toBeInTheDocument();
+});
+
+it('does not present zero results as zero-percent recall or coverage', async () => {
+  vi.mocked(analyzeSubfieldSql).mockResolvedValueOnce({ pruning: { entries: [], targets: [{ ...target, candidate_count: 0 }] } });
+  render(<RequiredSubfieldsPage />);
+  submit();
+  const result = await screen.findByRole('region', { name: '不可剪的亚字段' });
+  expect(within(result).getByText('未确认有不可剪的亚字段')).toBeInTheDocument();
+  expect(within(result).getByText('—')).toBeInTheDocument();
+  expect(within(result).getByText('未评测')).toBeInTheDocument();
+});
+
+it('checks an optional path separately and supplies optional UDF field use to both requests', async () => {
+  const api = vi.mocked(analyzeSubfieldSql);
+  api.mockResolvedValueOnce({ pruning: { entries: [
+    { ...target, path: '$.event.id', status: 'KEEP' },
+  ], targets: [{ ...target, candidate_count: 1 }] } });
+  api.mockResolvedValueOnce({ pruning: { entries: [
+    { ...target, path: '$.spare', status: 'PRUNE' },
+  ], targets: [{ ...target, candidate_count: 1 }] } });
+  render(<RequiredSubfieldsPage />);
+  fireEvent.change(screen.getByLabelText('待判定亚字段（选填）'), { target: { value: 'spare' } });
+  fireEvent.click(screen.getByText('UDF 字段（选填）'));
+  fireEvent.change(screen.getByLabelText('UDF 名称'), { target: { value: 'vendor.process' } });
+  fireEvent.change(screen.getByLabelText('使用的字段'), { target: { value: 'payload' } });
+  fireEvent.change(screen.getByLabelText('使用的亚字段'), { target: { value: 'event.id\n$.event.type' } });
+  submit();
+
+  expect(await screen.findByText('可剪')).toBeInTheDocument();
+  expect(screen.getByText('$.spare')).toBeInTheDocument();
+  expect(screen.getByText('$.event.id')).toBeInTheDocument();
+  const udf_field_usage = [{ name: 'vendor.process', field: 'payload', paths: ['$.event.id', '$.event.type'] }];
+  expect(api).toHaveBeenNthCalledWith(1, { sql, dialect: 'spark', pruning_targets: [target], udf_field_usage });
+  expect(api).toHaveBeenNthCalledWith(2, { sql, dialect: 'spark', pruning_targets: [{ ...target, paths: ['$.spare'] }], udf_field_usage });
+});
