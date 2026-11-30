@@ -750,28 +750,6 @@ def _tuple_key_proof(call, sql, spark, keep_sql_escapes):
                  for field in call.expressions[1:])
 
 
-def projection_json_tuple(projection):
-    call = _projection_call(projection)
-    if isinstance(call, exp.Dot):
-        # Still a possible generator, but the caller cannot prove an
-        # unqualified builtin from a qualified SQL call.
-        call = call.expression
-    return call if type(call) is exp.Anonymous and call.name.lower() == "json_tuple" else None
-
-
-def _spark_select_json_tuples(node, sql, *, native, keep_sql_escapes):
-    native &= not any(w.args.get("udfs") for w in node.find_all(exp.With))
-    for select in node.find_all(exp.Select):
-        for projection in select.selects:
-            call = projection_json_tuple(projection)
-            if call is None:
-                continue
-            projection.meta["pruning_select_json_tuple"] = True
-            if (native and _original_call_is(call, sql, "json_tuple")
-                    and len(call.expressions) >= 2 and not any(arg.is_star for arg in call.expressions)):
-                yield call, _tuple_key_proof(call, sql, True, keep_sql_escapes)
-
-
 # Retain only Spark schemas exercised by the bounded non-OUTER row rule.
 # A generic SQLGlot DataType is not validation of a Spark schema string.
 _FIXED_EXPLODE_ARRAY_DDL = re.compile(
@@ -781,7 +759,30 @@ _FIXED_EXPLODE_ARRAY_DDL = re.compile(
 _FIXED_EXPLODE_PATH = re.compile(r"\s*,\s*'\$\.([A-Za-z_][A-Za-z0-9_]*)'\s*\)")
 _EXPLODE_ROW_BUILTINS = ("explode", "split", "from_json", "get_json_object")
 _SELECT_EXPLODE_NAMES = ("explode", "explode_outer", "posexplode", "posexplode_outer")
-_SELECT_EXPLODE_BINDINGS = frozenset((*_EXPLODE_ROW_BUILTINS, *_SELECT_EXPLODE_NAMES, "array"))
+_SELECT_INLINE_NAMES = ("inline", "inline_outer")
+_SPARK_SELECT_GENERATORS = (*_SELECT_EXPLODE_NAMES, *_SELECT_INLINE_NAMES, "stack", "json_tuple")
+_INLINE_ARRAY_DDL = re.compile(
+    r"ARRAY\s*<\s*STRUCT\s*<\s*([A-Za-z_][A-Za-z_0-9]*\s*:\s*STRING"
+    r"(?:\s*,\s*[A-Za-z_][A-Za-z_0-9]*\s*:\s*STRING)*)\s*>\s*>",
+    re.I | re.ASCII,
+)
+_SPARK_GENERATOR_META = "pruning_spark_select_generator"
+
+
+@dataclass(frozen=True)
+class _SparkGeneratorContract:
+    """Independent proofs of row count and physical output slots."""
+    rows: str = "opaque"   # fixed, input (original JSON carrier), or opaque
+    columns: tuple[str, ...] | None = None
+    values: str = "opaque"
+    has_position: bool = False
+    tuple_keys: tuple[tuple[str, ...] | None, ...] = ()
+    bindings: frozenset[str] = frozenset()
+
+
+def spark_generator_contract(projection):
+    return projection.meta.get(_SPARK_GENERATOR_META)
+
 
 
 def _original_call_is(node, sql, name):
@@ -834,40 +835,122 @@ def _fixed_spark_explode_keys(node, sql):
             yield lateral, key
 
 
-def _projection_call(projection):
+def spark_generator_call(projection):
     while isinstance(projection, (exp.Alias, exp.Aliases, exp.Paren)):
         projection = projection.this
-    return projection
+    return projection.expression if isinstance(projection, exp.Dot) else projection
 
 
-def projection_explode(projection):
-    call = _projection_call(projection)
-    return call if isinstance(call, exp.Explode) else None
+def spark_generator_array(call):
+    return call.expressions[0] if isinstance(call, exp.Anonymous) else call.this
 
 
-def _spark_select_explode_rows(node, sql, *, prove_shape):
-    # A query can consume the generated rows without consuming its output
-    # slot. Record the syntactic generator even when its binding is unclear.
-    prove_shape &= not any(w.args.get("udfs") for w in node.find_all(exp.With))
+def _safe_generator_text(value, sql):
+    return (isinstance(value, exp.Null) or _fixed_explode_json_key(value, sql)
+            or (isinstance(value, exp.Literal) and value.is_string
+                and value.meta.get("pruning_plain_text_literal")))
+
+
+def _literal_generator_array(value, sql):
+    return type(value) is exp.Array and _original_call_is(value, sql, "array")
+
+
+def _explode_contract(call, sql, name):
+    if not isinstance(call, exp.Explode) or call.expressions:
+        return None
+    array = call.this
+    positional = isinstance(call, exp.Posexplode)
+    columns = ("pos", "col") if positional else ("col",)
+    if (_literal_generator_array(array, sql)
+            and all(_safe_generator_text(value, sql) for value in array.expressions)):
+        return _SparkGeneratorContract("fixed", columns, "expression", positional,
+                                       bindings=frozenset({name, "array", "get_json_object"}))
+    if _fixed_spark_explode_input(call, sql):
+        return _SparkGeneratorContract("input", columns, "expression", positional,
+                                       bindings=frozenset({name, "split", "from_json", "get_json_object"}))
+    # Preserve normal value tracing for a verified native explode even
+    # when its array/map shape and default column set cannot be proved.
+    return _SparkGeneratorContract(values="expression", bindings=frozenset({name}))
+
+
+def _inline_contract(call, sql, name):
+    if not (type(call) is exp.Inline or type(call) is exp.Anonymous and len(call.expressions) == 1):
+        return None
+    array = spark_generator_array(call)
+    if (type(array) is exp.FromJson and set(array.args) == {"this", "expression"}
+            and _original_call_is(array, sql, "from_json") and _fixed_explode_json_key(array.this, sql)):
+        schema = array.expression
+        if isinstance(schema, exp.Literal) and schema.meta.get("pruning_plain_text_literal"):
+            if fields := _INLINE_ARRAY_DDL.fullmatch(schema.this):
+                columns = tuple(part.split(":")[0].strip() for part in fields[1].split(","))
+                if len({col.casefold() for col in columns}) == len(columns):
+                    return _SparkGeneratorContract("input", columns, "expression",
+                                                   bindings=frozenset({name, "from_json", "get_json_object"}))
+
+    if _literal_generator_array(array, sql) and array.expressions:
+        columns = None
+        for struct in array.expressions:
+            if (type(struct) is not exp.Struct or not struct.meta.get("pruning_literal_named_struct")
+                    or not _original_call_is(struct, sql, "named_struct")
+                    or not all(isinstance(field, exp.PropertyEQ) and _safe_generator_text(field.expression, sql)
+                               for field in struct.expressions)):
+                return None
+            names = tuple(field.name for field in struct.expressions)
+            if not names or columns is not None and columns != names:
+                return None
+            columns = names
+        return _SparkGeneratorContract("fixed", columns, "inline",
+                                       bindings=frozenset({name, "array", "named_struct", "get_json_object"}))
+    return None
+
+
+def _stack_contract(call, sql):
+    if type(call) is not exp.Stack:
+        return None
+    n = call.this
+    if (not isinstance(n, exp.Literal) or not n.is_int
+            or not re.fullmatch(r"[1-9][0-9]{0,9}", n.this) or not _original_call_is(n, sql, n.this)):
+        return None
+    rows = int(n.this)
+    if (rows > 2_147_483_647 or not call.expressions
+            or not all(_safe_generator_text(value, sql) for value in call.expressions)):
+        return None
+    width = (len(call.expressions) + rows - 1) // rows
+    return _SparkGeneratorContract("fixed", tuple(f"col{i}" for i in range(width)), "stack",
+                                   bindings=frozenset({"stack", "get_json_object"}))
+
+
+def _spark_generator_proof(call, sql, *, prove_shape, native_tuple, keep_sql_escapes):
+    name = next((name for name in _SPARK_SELECT_GENERATORS if _original_call_is(call, sql, name)), None)
+    if name == "json_tuple":
+        if native_tuple and len(call.expressions) >= 2 and not any(arg.is_star for arg in call.expressions):
+            keys = _tuple_key_proof(call, sql, True, keep_sql_escapes)
+            return _SparkGeneratorContract("fixed", tuple(f"c{i}" for i in range(len(keys))), "tuple",
+                                           tuple_keys=keys, bindings=frozenset({name}))
+    elif prove_shape:
+        if name in _SELECT_EXPLODE_NAMES:
+            return _explode_contract(call, sql, name)
+        if name in _SELECT_INLINE_NAMES:
+            return _inline_contract(call, sql, name)
+        if name == "stack":
+            return _stack_contract(call, sql)
+    return None
+
+
+def _spark_select_generators(node, sql, *, prove_shape, native_tuple, keep_sql_escapes):
+    if any(w.args.get("udfs") for w in node.find_all(exp.With)):
+        prove_shape = native_tuple = False
     for select in node.find_all(exp.Select):
-        for projection in select.selects:
-            generator = projection_explode(projection)
-            if generator is None:
+        for index, projection in enumerate(select.selects):
+            call = spark_generator_call(projection)
+            if not (isinstance(call, (exp.Explode, exp.Inline, exp.Stack))
+                    or type(call) is exp.Anonymous and call.name.lower() in _SPARK_SELECT_GENERATORS):
                 continue
-            projection.meta["pruning_select_explode_rows"] = "opaque"
-            if (not prove_shape or generator.expressions
-                    or not any(_original_call_is(generator, sql, name) for name in _SELECT_EXPLODE_NAMES)):
-                continue
-            array = generator.this
-            if (type(array) is exp.Array and _original_call_is(array, sql, "array")
-                    and all(isinstance(value, exp.Null) or _fixed_explode_json_key(value, sql)
-                            or (isinstance(value, exp.Literal) and value.is_string
-                                and value.meta.get("pruning_plain_text_literal"))
-                            for value in array.expressions)):
-                # The exact number of slots (including nulls) is fixed.
-                yield projection, "fixed"
-            elif _fixed_spark_explode_input(generator, sql):
-                yield projection, "input"
+            proof = _spark_generator_proof(call, sql, prove_shape=prove_shape,
+                                           native_tuple=native_tuple, keep_sql_escapes=keep_sql_escapes)
+            # Track the owning slot, since rewriting a same-name macro can
+            # replace the original expression (and its metadata) entirely.
+            yield select, index, call, proof
 
 
 def _mark_template_references(node):
@@ -1090,8 +1173,7 @@ def parse_result_statements(
     complete &= external_complete
     results = []
     fixed_explode_keys = []
-    select_explode_proofs = []
-    select_tuple_proofs = []
+    select_generators = []
     rebound_functions = {}
     pending_drops = []
     routing_scopes = {}
@@ -1209,21 +1291,16 @@ def parse_result_statements(
                                 and "json_tuple" not in macros and "json_tuple" not in function_bindings)
                 if (hive or spark) and native_tuple:
                     _mark_native_json_tuples(node, sql, spark=spark, keep_sql_escapes=spark_keep_sql_escapes)
-                if spark:
-                    select_tuple_proofs.extend(
-                        (task, call, keys) for call, keys in _spark_select_json_tuples(
-                            node, sql, native=native_tuple, keep_sql_escapes=spark_keep_sql_escapes,
-                        )
-                    )
                 if spark and complete and not udf_sql and not unresolved_function_ddl and not any(
                     name in macros or name in function_bindings for name in _EXPLODE_ROW_BUILTINS
                 ):
                     fixed_explode_keys.extend((task, lateral, key)
                                               for lateral, key in _fixed_spark_explode_keys(node, sql))
                 if spark:
-                    select_explode_proofs.extend(
-                        (task, projection, proof) for projection, proof in _spark_select_explode_rows(
+                    select_generators.extend(
+                        (task, select, slot, call, proof) for select, slot, call, proof in _spark_select_generators(
                             node, sql, prove_shape=complete and not udf_sql and not unresolved_function_ddl,
+                            native_tuple=native_tuple, keep_sql_escapes=spark_keep_sql_escapes,
                         )
                     )
                 if spark and not unresolved_function_ddl and not any(
@@ -1300,11 +1377,12 @@ def parse_result_statements(
         for task, lateral, key in fixed_explode_keys:
             if not rebound_functions.get(task, set()).intersection(_EXPLODE_ROW_BUILTINS):
                 lateral.meta["pruning_fixed_explode_key"] = key
-        for task, projection, proof in select_explode_proofs:
-            if not rebound_functions.get(task, set()).intersection(_SELECT_EXPLODE_BINDINGS):
-                projection.meta["pruning_select_explode_rows"] = proof
-    for task, call, keys in select_tuple_proofs:
-        if "json_tuple" not in rebound_functions.get(task, ()):
-            call.meta["pruning_native_json_tuple"] = True
-            call.meta["pruning_json_tuple_keys"] = keys
+    for task, select, slot, call, proof in select_generators:
+        if slot >= len(select.selects):
+            continue
+        projection = select.selects[slot]
+        trusted = (proof is not None and spark_generator_call(projection) is call
+                   and (complete or proof.values == "tuple")
+                   and not proof.bindings.intersection(rebound_functions.get(task, ())))
+        projection.meta[_SPARK_GENERATOR_META] = proof if trusted else _SparkGeneratorContract()
     return results, complete

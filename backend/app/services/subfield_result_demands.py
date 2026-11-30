@@ -8,7 +8,7 @@ from sqlglot.errors import OptimizeError, SqlglotError
 from sqlglot.jsonpath import parse as parse_path
 from sqlglot.optimizer.scope import Scope, build_scope
 
-from app.services.subfield_result_parser import projection_explode, projection_json_tuple
+from app.services.subfield_result_parser import spark_generator_array, spark_generator_call, spark_generator_contract
 from app.services.subfield_template_relations import DYNAMIC_NAMESPACE, possibly_names_source
 
 from app.services.subfield_branch_guards import (
@@ -227,39 +227,29 @@ class _OutputSlot:
     name: str | None
     projection: exp.Expression
     position_only: bool = False
-    tuple_index: int | None = None
+    generator_index: int | None = None
 
 
 def _is_projected_generator(projection):
-    return ("pruning_select_explode_rows" in projection.meta
-            or "pruning_select_json_tuple" in projection.meta)
+    return spark_generator_contract(projection) is not None
 
 
 def _output_slots(query):
     for projection in query.selects:
-        if not _is_projected_generator(projection):
+        contract = spark_generator_contract(projection)
+        if contract is None:
             yield _OutputSlot(None if projection.is_star else projection.alias_or_name, projection)
             continue
-
-        # SQLGlot stores a generator as one projection; Spark exports
-        # one or more columns. Default names require a proved output schema.
-        proof = projection.meta.get("pruning_select_explode_rows")
-        positional = proof in {"fixed", "input"} and isinstance(projection_explode(projection), exp.Posexplode)
-        call = projection_json_tuple(projection) if projection.meta.get("pruning_select_json_tuple") else None
-        keys = call.meta.get("pruning_json_tuple_keys") if call is not None else None
         if isinstance(projection, exp.Aliases):
             names = [alias.name for alias in projection.expressions]
         elif projection.alias:
             names = [projection.alias]
-        elif keys is not None:
-            names = [f"c{i}" for i in range(len(keys))]
-        elif proof in {"fixed", "input"}:
-            names = ["pos", "col"] if positional else ["col"]
         else:
-            names = [None]
+            names = contract.columns or (None,)
+        known_slots = contract.columns is not None and len(names) == len(contract.columns)
         for index, name in enumerate(names):
-            tuple_index = index if keys is not None and len(names) == len(keys) else None
-            yield _OutputSlot(name, projection, positional and len(names) == 2 and index == 0, tuple_index)
+            yield _OutputSlot(name, projection, known_slots and contract.has_position and index == 0,
+                              index if known_slots else None)
 
 
 class _Walker:
@@ -486,7 +476,9 @@ class _Walker:
             if len(matches) != 1:
                 return False
             out = matches[0]
-            if out.tuple_index is None and not self._is_plain_text_value(out.projection):
+            contract = spark_generator_contract(out.projection)
+            tuple_text = out.generator_index is not None and contract is not None and contract.values == "tuple"
+            if not tuple_text and not self._is_plain_text_value(out.projection):
                 return False
         return True
 
@@ -531,7 +523,7 @@ class _Walker:
             names = self.names(scope)
             for n in range(len(keys)):
                 if slot in (None, n, names[n] if n < len(names) else None):
-                    self._json_tuple_slot(call, n, scope, path, mode, evidence, reason)
+                    self._json_tuple_slot(call, n, keys[n], scope, path, mode, evidence, reason)
             return
         if not isinstance(query, exp.Select):
             return
@@ -578,15 +570,28 @@ class _Walker:
         if out.position_only:
             return
         p = out.projection
-        if out.tuple_index is not None:
-            self._json_tuple_slot(projection_json_tuple(p), out.tuple_index, scope, path, mode, evidence, reason)
-            return
+        contract = spark_generator_contract(p)
+        if contract is not None:
+            index = out.generator_index
+            call = spark_generator_call(p)
+            if index is not None and contract.values == "tuple":
+                self._json_tuple_slot(call, index, contract.tuple_keys[index], scope, path, mode, evidence, reason)
+                return
+            if index is not None and contract.values == "inline":
+                for struct in spark_generator_array(call).expressions:
+                    self.value(struct.expressions[index].expression, scope, path, mode, evidence or call, reason)
+                return
+            if index is not None and contract.values == "stack":
+                for value in call.expressions[index::len(contract.columns)]:
+                    self.value(value, scope, path, mode, evidence or call, reason)
+                return
+            if contract.values == "opaque" or contract.columns is not None and index is None:
+                mode = "opaque"
         value = p.this if alias_operand and isinstance(p, exp.Alias) else p
         self.value(value, scope, path, mode, evidence, reason)
 
-    def _json_tuple_slot(self, call, index, scope, path, mode, evidence, reason):
+    def _json_tuple_slot(self, call, index, possible_keys, scope, path, mode, evidence, reason):
         args = call.expressions
-        possible_keys = call.meta["pruning_json_tuple_keys"][index]
         if possible_keys is None:
             self.extract(args[0], args[index + 1], scope, path, mode, evidence or call, reason, key_literal=True,
                          json_text_result=True, native_path_gap=((), "dynamic_json_key"))
@@ -932,21 +937,14 @@ class _Walker:
             self.rows(branch, mode)
         if isinstance(query, exp.Select):
             for projection in query.selects:
-                if projection.meta.get("pruning_select_json_tuple"):
-                    call = projection_json_tuple(projection)
-                    if not self.native_json_tuple(call):
-                        self.value(projection, scope, (), "opaque", projection, "projection_generator_row_control")
+                contract = spark_generator_contract(projection)
+                if contract is None or contract.rows == "fixed":
                     continue
-                proof = projection.meta.get("pruning_select_explode_rows")
-                if proof is None or proof == "fixed":
-                    continue
-                generator = projection_explode(projection)
                 reason = "projection_generator_row_control"
-                if proof == "input" and generator is not None:
-                    self.value(generator.this.this, scope, (), mode, generator, reason)
+                if contract.rows == "input":
+                    generator = spark_generator_call(projection)
+                    self.value(spark_generator_array(generator).this, scope, (), mode, generator, reason)
                 else:
-                    # The generated rows are live even if all generated
-                    # values are discarded. An opaque binding isn't fixed.
                     self.value(projection, scope, (), "opaque", projection, reason)
         if query.args.get("distinct") or isinstance(query, (exp.Except, exp.Intersect)):
             self.select(scope, mode=mode, reason="distinct_control")
