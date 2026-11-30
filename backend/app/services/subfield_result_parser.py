@@ -66,6 +66,28 @@ class _SparkPruningParser(SparkParser):
                 ordered.meta["pruning_spark_order_all"] = True
         return ordered
 
+    def _parse_group(self, skip_group_by_token=False):
+        first = self._curr if skip_group_by_token else self._next
+        group = super()._parse_group(skip_group_by_token)
+        if group is None:
+            return None
+        bare = group.args.get("all") and first is not None and first.token_type == TokenType.ALL
+        if bare:
+            # The generic grammar stores a leading ALL as a boolean. Spark
+            # first treats it as an ordinary name, including its spelling.
+            name = self.expression(exp.Identifier(this=first.text), token=first)
+            group.set("all", None)
+            group.set("expressions", [exp.Column(this=name), *group.expressions])
+        if len(group.expressions) == 1 and not any(
+            group.args.get(k) for k in ("rollup", "cube", "grouping_sets", "totals")
+        ):
+            ref = group.expressions[0]
+            while isinstance(ref, exp.Paren):
+                ref = ref.this
+            if isinstance(ref, exp.Column) and len(ref.parts) == 1 and ref.name.casefold() == "all":
+                group.meta["pruning_spark_group_all"] = True
+        return group
+
     def _is_fixed_struct_key(self, key):
         pos = key.meta.get("start")
         return (isinstance(key, exp.Literal) and key.is_string and pos is not None

@@ -684,7 +684,7 @@ class _Walker:
         self.relation(source, name, path, mode, read, "inner_explode_row_control")
         return True
 
-    def _sort_input_has_exact_name(self, relation, name):
+    def _input_has_exact_name(self, relation, name):
         if isinstance(relation, exp.Table):
             return (DYNAMIC_NAMESPACE not in relation.meta
                     and name in self.schema_spellings.get(_table(relation), ()))
@@ -717,7 +717,7 @@ class _Walker:
         simple_select = (isinstance(query, exp.Select) and not query.args.get("group")
                          and not query.args.get("distinct")
                          and not any(p.find(exp.AggFunc) for p in query.selects))
-        exact_input = simple_select and any(self._sort_input_has_exact_name(src, name) for src in inputs)
+        exact_input = simple_select and any(self._input_has_exact_name(src, name) for src in inputs)
         for src in inputs:
             chosen = exact_input and not outputs and len(inputs) == 1
             self.relation(src, folded, (), mode if chosen else "gap", evidence, reason)
@@ -729,6 +729,40 @@ class _Walker:
         unknown_output = isinstance(query, exp.SetOperation) and any(p.is_star for p in query.selects)
         self.select(scope, mode="gap" if outputs or inputs or unknown_output else mode,
                     evidence=evidence, reason=reason)
+
+    def _expand_group_all(self, scope, mode, evidence=None):
+        for index, projection in enumerate(scope.expression.selects):
+            value = projection.this if isinstance(projection, exp.Alias) else projection
+            if isinstance(value, exp.AggFunc):
+                continue
+            if projection.is_star:
+                self.select(scope, mode="gap", evidence=evidence, reason="group_all_control")
+            else:
+                self.select(scope, index, mode="gap" if value.find(exp.AggFunc) else mode,
+                            evidence=evidence, reason="group_all_control")
+
+    def _spark_group_all(self, scope, ref, mode, *, evidence=None):
+        name = ref.name
+        evidence = ref if evidence is None else evidence
+        folded = _name(name)
+        inputs = [src for src in self.sources(scope).values() if self.can_bind(src, folded) is not False]
+        exact_input = any(self._input_has_exact_name(src, name) for src in inputs)
+        for src in inputs:
+            chosen = exact_input and len(inputs) == 1
+            self.relation(src, folded, (), mode if chosen else "gap", evidence, "group_control")
+        if exact_input:
+            # GROUP BY binds an input before considering output aliases, the
+            # reverse of ORDER BY's output-first resolution.
+            return
+
+        aliases = [(i, p.alias) for i, p in enumerate(scope.expression.selects)
+                   if isinstance(p, exp.Alias) and _name(p.alias) == folded
+                   and p.find(exp.AggFunc) is None]
+        if not inputs and len(aliases) == 1 and aliases[0][1] == name:
+            # In either alias-binding or expansion, this non-aggregate
+            # expression participates. Other projections may not.
+            self.select(scope, aliases[0][0], mode=mode, evidence=evidence, reason="group_control")
+        self._expand_group_all(scope, "gap" if inputs or aliases else mode, evidence)
 
     def rows(self, scope, mode="read"):
         if self._active_opaque_input is not None:
@@ -772,15 +806,7 @@ class _Walker:
             self.select(scope, mode=mode, reason="distinct_control")
         group = query.args.get("group")
         if group is not None and group.args.get("all"):
-            for index, projection in enumerate(query.selects):
-                value = projection.this if isinstance(projection, exp.Alias) else projection
-                if isinstance(value, exp.AggFunc):
-                    continue
-                if projection.is_star:
-                    self.select(scope, mode="gap", reason="group_all_control")
-                else:
-                    self.select(scope, index, mode="gap" if value.find(exp.AggFunc) else mode,
-                                reason="group_all_control")
+            self._expand_group_all(scope, mode)
         for clause in ("where", "group", "having", "qualify", "order", "sort", "cluster",
                        "distribute", "connect", "match", "limit", "offset"):
             control = query.args.get(clause)
@@ -791,6 +817,16 @@ class _Walker:
                     if remaining is not None:
                         for term in remaining:
                             self.value(term, scope, (), mode, None, reason)
+                        continue
+                if (clause == "group" and len(item.expressions) == 1
+                        and not any(item.args.get(k) for k in ("rollup", "cube", "grouping_sets", "totals"))):
+                    group_ref = plain(item.expressions[0])
+                    if item.meta.get("pruning_spark_group_all"):
+                        self._spark_group_all(scope, group_ref, mode)
+                        continue
+                    possible = _possible_spark_column(group_ref)
+                    if possible is not None and _name(possible.name) == "all":
+                        self._spark_group_all(scope, possible, "gap", evidence=group_ref)
                         continue
                 if clause == "order" and len(item.expressions) == 1:
                     sort = item.expressions[0]
