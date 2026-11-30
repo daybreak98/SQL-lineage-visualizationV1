@@ -8,6 +8,7 @@ from sqlglot.errors import OptimizeError, SqlglotError
 from sqlglot.jsonpath import parse as parse_path
 from sqlglot.optimizer.scope import Scope, build_scope
 
+from app.services.subfield_result_parser import projection_explode
 from app.services.subfield_template_relations import DYNAMIC_NAMESPACE, possibly_names_source
 
 from app.services.subfield_branch_guards import (
@@ -848,6 +849,19 @@ class _Walker:
                 # value or row control is traced to them via relation().
         for branch in self.branches(scope):
             self.rows(branch, mode)
+        if isinstance(query, exp.Select):
+            for projection in query.selects:
+                proof = projection.meta.get("pruning_select_explode_rows")
+                if proof is None or proof == "fixed":
+                    continue
+                generator = projection_explode(projection)
+                reason = "projection_generator_row_control"
+                if proof == "input" and generator is not None:
+                    self.value(generator.this.this, scope, (), mode, generator, reason)
+                else:
+                    # The generated rows are live even if all generated
+                    # values are discarded. An opaque binding isn't fixed.
+                    self.value(projection, scope, (), "opaque", projection, reason)
         if query.args.get("distinct") or isinstance(query, (exp.Except, exp.Intersect)):
             self.select(scope, mode=mode, reason="distinct_control")
         group = query.args.get("group")

@@ -756,12 +756,43 @@ _FIXED_EXPLODE_ARRAY_DDL = re.compile(
 )
 _FIXED_EXPLODE_PATH = re.compile(r"\s*,\s*'\$\.([A-Za-z_][A-Za-z0-9_]*)'\s*\)")
 _EXPLODE_ROW_BUILTINS = ("explode", "split", "from_json", "get_json_object")
+_SELECT_EXPLODE_NAMES = ("explode", "explode_outer", "posexplode", "posexplode_outer")
+_SELECT_EXPLODE_BINDINGS = frozenset((*_EXPLODE_ROW_BUILTINS, *_SELECT_EXPLODE_NAMES, "array"))
 
 
 def _original_call_is(node, sql, name):
     start, end = node.meta.get("start"), node.meta.get("end")
     return (start is not None and end is not None and not isinstance(node.parent, exp.Dot)
             and sql[start:end + 1].lower() == name)
+
+
+def _fixed_explode_json_key(read, sql):
+    if type(read) is not exp.JSONExtractScalar or not read.meta.get("pruning_json_text_extraction"):
+        return None
+    column = read.this
+    if (not isinstance(column, exp.Column) or column.is_star or column.db
+            or (end := column.this.meta.get("end")) is None):
+        return None
+    if key := _FIXED_EXPLODE_PATH.match(sql, end + 1):
+        return key[1]
+    return None
+
+
+def _fixed_spark_explode_input(generator, sql):
+    array = generator.this
+    if type(array) is exp.RegexpSplit:
+        name, argument_ok = "split", lambda text: text == ","
+    elif type(array) is exp.FromJson:
+        name, argument_ok = "from_json", _FIXED_EXPLODE_ARRAY_DDL.fullmatch
+    else:
+        return None
+    if set(array.args) != {"this", "expression"} or not _original_call_is(array, sql, name):
+        return None
+    literal = array.expression
+    if (not isinstance(literal, exp.Literal) or not literal.meta.get("pruning_plain_text_literal")
+            or not argument_ok(literal.this)):
+        return None
+    return _fixed_explode_json_key(array.this, sql)
 
 
 def _fixed_spark_explode_keys(node, sql):
@@ -775,26 +806,39 @@ def _fixed_spark_explode_keys(node, sql):
                 or len(lateral.alias_column_names) != 1 or type(generator) is not exp.Explode or generator.expressions
                 or not _original_call_is(generator, sql, "explode")):
             continue
-        array = generator.this
-        if type(array) is exp.RegexpSplit:
-            name, argument_ok = "split", lambda text: text == ","
-        elif type(array) is exp.FromJson:
-            name, argument_ok = "from_json", _FIXED_EXPLODE_ARRAY_DDL.fullmatch
-        else:
-            continue
-        if set(array.args) != {"this", "expression"} or not _original_call_is(array, sql, name):
-            continue
-        literal, read = array.expression, array.this
-        if (not isinstance(literal, exp.Literal) or not literal.meta.get("pruning_plain_text_literal")
-                or not argument_ok(literal.this) or type(read) is not exp.JSONExtractScalar
-                or not read.meta.get("pruning_json_text_extraction")):
-            continue
-        column = read.this
-        if (not isinstance(column, exp.Column) or column.is_star or column.db
-                or (end := column.this.meta.get("end")) is None):
-            continue
-        if key := _FIXED_EXPLODE_PATH.match(sql, end + 1):
-            yield lateral, key[1]
+        if key := _fixed_spark_explode_input(generator, sql):
+            yield lateral, key
+
+
+def projection_explode(projection):
+    while isinstance(projection, (exp.Alias, exp.Aliases, exp.Paren)):
+        projection = projection.this
+    return projection if isinstance(projection, exp.Explode) else None
+
+
+def _spark_select_explode_rows(node, sql, *, prove_shape):
+    # A query can consume the generated rows without consuming its output
+    # slot. Record the syntactic generator even when its binding is unclear.
+    prove_shape &= not any(w.args.get("udfs") for w in node.find_all(exp.With))
+    for select in node.find_all(exp.Select):
+        for projection in select.selects:
+            generator = projection_explode(projection)
+            if generator is None:
+                continue
+            projection.meta["pruning_select_explode_rows"] = "opaque"
+            if (not prove_shape or generator.expressions
+                    or not any(_original_call_is(generator, sql, name) for name in _SELECT_EXPLODE_NAMES)):
+                continue
+            array = generator.this
+            if (type(array) is exp.Array and _original_call_is(array, sql, "array")
+                    and all(isinstance(value, exp.Null) or _fixed_explode_json_key(value, sql)
+                            or (isinstance(value, exp.Literal) and value.is_string
+                                and value.meta.get("pruning_plain_text_literal"))
+                            for value in array.expressions)):
+                # The exact number of slots (including nulls) is fixed.
+                yield projection, "fixed"
+            elif _fixed_spark_explode_input(generator, sql):
+                yield projection, "input"
 
 
 def _mark_template_references(node):
@@ -1017,7 +1061,8 @@ def parse_result_statements(
     complete &= external_complete
     results = []
     fixed_explode_keys = []
-    rebound_explode_tasks = set()
+    select_explode_proofs = []
+    rebound_functions = {}
     pending_drops = []
     routing_scopes = {}
     slices = []
@@ -1058,23 +1103,20 @@ def parse_result_statements(
             macro = _MACRO.fullmatch(statement) if hive_like else None
             if macro:
                 name = macro[1].lower()
-                if name in _EXPLODE_ROW_BUILTINS:
-                    rebound_explode_tasks.add(task)
+                rebound_functions.setdefault(task, set()).add(name)
                 macros[name] = _read_macro(normalized, start, start + len(statement), reader, lines, macro)
                 complete = complete and macros[name] is not None
                 continue
             drop = _DROP_MACRO.fullmatch(statement) if hive_like else None
             if drop:
                 name = drop[1].lower()
-                if name in _EXPLODE_ROW_BUILTINS:
-                    rebound_explode_tasks.add(task)
+                rebound_functions.setdefault(task, set()).add(name)
                 macros.pop(name, None)
                 continue
             registration = _TEMP_FUNCTION.fullmatch(statement) if hive_like else None
             if registration:
                 name = registration[1].lower()
-                if name in _EXPLODE_ROW_BUILTINS:
-                    rebound_explode_tasks.add(task)
+                rebound_functions.setdefault(task, set()).add(name)
                 # A separately supplied body describes this registered function.
                 # An in-script macro is a different binding, and a change of
                 # registered implementation makes a by-name body ambiguous.
@@ -1141,6 +1183,12 @@ def parse_result_statements(
                 ):
                     fixed_explode_keys.extend((task, lateral, key)
                                               for lateral, key in _fixed_spark_explode_keys(node, sql))
+                if spark:
+                    select_explode_proofs.extend(
+                        (task, projection, proof) for projection, proof in _spark_select_explode_rows(
+                            node, sql, prove_shape=complete and not udf_sql and not unresolved_function_ddl,
+                        )
+                    )
                 if spark and not unresolved_function_ddl and not any(
                     name in macros or name in function_bindings for name in ("to_json", "named_struct")
                 ):
@@ -1213,6 +1261,9 @@ def parse_result_statements(
         complete &= _write_routing_is_independent(following)
     if complete:
         for task, lateral, key in fixed_explode_keys:
-            if task not in rebound_explode_tasks:
+            if not rebound_functions.get(task, set()).intersection(_EXPLODE_ROW_BUILTINS):
                 lateral.meta["pruning_fixed_explode_key"] = key
+        for task, projection, proof in select_explode_proofs:
+            if not rebound_functions.get(task, set()).intersection(_SELECT_EXPLODE_BINDINGS):
+                projection.meta["pruning_select_explode_rows"] = proof
     return results, complete
