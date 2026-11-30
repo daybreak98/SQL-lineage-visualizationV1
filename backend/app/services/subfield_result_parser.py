@@ -1014,7 +1014,9 @@ def _spark_from_generators(node, sql, *, prove_shape, native_tuple, keep_sql_esc
         projection.meta.update(call.meta)
         projection.meta["pruning_from_generator"] = True
         inner = exp.Select(expressions=[projection])
-        table.replace(exp.Subquery(this=inner, **relation_args))
+        relation = exp.Subquery(this=inner, **relation_args)
+        relation.meta["pruning_from_generator"] = True
+        table.replace(relation)
         yield inner, 0, projection, proof
 
 
@@ -1162,7 +1164,10 @@ def _unbound_freemarker_sink_is_independent(statement, suffix):
         return False
     # Inspect the entire INSERT, including any attached WITH, subqueries and
     # all branches. Include even CTE references in the conservative check.
-    if (statement.find(exp.UDTF) is not None
+    # A synthesized scope exposes arguments, not an inventory of reads
+    # performed by the original table function. It is not a plain subquery.
+    if (any(isinstance(relation, exp.UDTF) or relation.meta.get("pruning_from_generator")
+            for relation in statement.find_all(exp.UDTF, exp.Subquery))
             or any(node.args.get("recursive") for node in statement.find_all(exp.With))
             or any(node.args.get("into") for node in statement.find_all(exp.Query))):
         return False

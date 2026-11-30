@@ -1,4 +1,5 @@
 import pytest
+from fastapi.testclient import TestClient
 from sqlglot import exp
 
 from app.services.subfield_pruning import assess_pruning
@@ -53,6 +54,23 @@ def test_static_distinct_sink_suffix_allows_pruning_without_claiming_a_physical_
 def test_incomplete_or_overlapping_reads_do_not_certify_negative(query):
     assert not parse_result_statements(_write(query), "spark")[1]
     assert _decisions(_write(query))["$.unused"] == "UNKNOWN"
+
+
+def test_opaque_from_relation_cannot_prove_sink_independence_in_the_api():
+    from app.main import app
+
+    sql = _write(_PROJECTION + " CROSS JOIN read_files('/unknown') d")
+    with TestClient(app) as client:
+        response = client.post("/api/sql/subfield-lineage", json={
+            "sql": sql, "dialect": "spark",
+            "source_schemas": {_SOURCE: {
+                "columns": ["payload"], "complete": True, "version": "fixture", "evidence": "source schema",
+            }},
+            "pruning_targets": [{"source": _SOURCE, "column": "payload", "paths": ["$.used", "$.unused"]}],
+        })
+    assert response.status_code == 200, response.text
+    statuses = {entry["path"]: entry["status"] for entry in response.json()["pruning"]["entries"]}
+    assert statuses == {"$.used": "UNKNOWN", "$.unused": "UNKNOWN"}
 
 
 @pytest.mark.parametrize("prefix,suffix", [
