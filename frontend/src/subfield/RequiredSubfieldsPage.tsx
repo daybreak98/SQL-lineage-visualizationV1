@@ -17,7 +17,7 @@ type RequiredResult = {
   table: string;
   field: string;
   required_subfields: string[];
-  recall: number | null;
+  recall: { hits: number; labels: number; rate: number } | null;
   path_check?: PathCheck;
   coverage: { checked: number; candidates: number; rate: number | null };
 };
@@ -44,7 +44,6 @@ function readResult(response: unknown, target: Target): RequiredResult | null {
     table: target.source,
     field: target.column,
     required_subfields: [...verdicts].filter(([, status]) => status === 'KEEP').map(([path]) => path),
-    // This query does not include an independently evaluated list of required paths.
     recall: null,
     coverage: { checked, candidates, rate: candidates ? checked / candidates : null },
   };
@@ -56,6 +55,7 @@ export default function RequiredSubfieldsPage() {
   const [source, setSource] = useState('');
   const [column, setColumn] = useState('');
   const [path, setPath] = useState('');
+  const [annotations, setAnnotations] = useState('');
   const [udfs, setUdfs] = useState<UdfDraft[]>([emptyUdf()]);
   const [result, setResult] = useState<RequiredResult | null>(null);
   const [busy, setBusy] = useState(false);
@@ -86,6 +86,7 @@ export default function RequiredSubfieldsPage() {
     }));
     const request = { sql, dialect, ...(udfUsage.length ? { udf_field_usage: udfUsage } : {}) };
     const target = { source: source.trim(), column: column.trim() };
+    const labels = new Set(annotations.split(/\r?\n/).map(line => line.trim()).filter(Boolean));
     setBusy(true);
     try {
       const response = await analyzeSubfieldSql({ ...request, pruning_targets: [target] });
@@ -93,6 +94,10 @@ export default function RequiredSubfieldsPage() {
       if (!next) {
         setError('未获得查询结果，请重试。');
         return;
+      }
+      if (labels.size) {
+        const hits = next.required_subfields.filter(path => labels.has(path)).length;
+        next.recall = { hits, labels: labels.size, rate: hits / labels.size };
       }
       if (path.trim()) {
         const candidate = normalizePath(path);
@@ -177,6 +182,18 @@ export default function RequiredSubfieldsPage() {
             </div>)}
             <button type="button" onClick={() => setUdfs(rows => [...rows, emptyUdf()])}>添加 UDF 字段</button>
           </details>
+          <details className="required-fields__udfs">
+            <summary>评测（选填）</summary>
+            <label className="required-fields__udf-row">人工确认的不可剪路径
+              <textarea className="required-fields__udf-paths" value={annotations} spellCheck={false}
+                placeholder="每行一个，例如 $.event.id" onChange={event => {
+                  setAnnotations(event.target.value);
+                  setResult(current => current?.recall ? { ...current, recall: null } : current);
+                  setCopyStatus('');
+                }} />
+            </label>
+            <small>填好后查询；标注只用于本页评测。</small>
+          </details>
           <div className="required-fields__actions">
             <button type="submit" className="required-fields__submit" disabled={!canSubmit || busy}>
               {busy ? '查询中…' : '查询'}
@@ -195,7 +212,9 @@ export default function RequiredSubfieldsPage() {
         </div>
         {result ? <>
           <dl className="required-fields__metrics">
-            <div><dt>召回率</dt><dd>{result.recall === null ? '未评测' : percent.format(result.recall)}</dd></div>
+            <div><dt>召回率</dt><dd>{result.recall ? percent.format(result.recall.rate) : '未评测'}</dd>
+              {result.recall && <dd className="required-fields__count">命中 / 标注：{result.recall.hits} / {result.recall.labels}</dd>}
+            </div>
             <div><dt>判定覆盖率</dt><dd>{result.coverage.rate === null ? '—' : percent.format(result.coverage.rate)}</dd>
               {result.coverage.candidates > 0 && <dd className="required-fields__count">
                 {result.coverage.checked} / {result.coverage.candidates}

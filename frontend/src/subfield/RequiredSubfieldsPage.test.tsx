@@ -68,3 +68,55 @@ it('checks an optional path separately and supplies optional UDF field use to bo
   expect(api).toHaveBeenNthCalledWith(1, { sql, dialect: 'spark', pruning_targets: [target], udf_field_usage });
   expect(api).toHaveBeenNthCalledWith(2, { sql, dialect: 'spark', pruning_targets: [{ ...target, paths: ['$.spare'] }], udf_field_usage });
 });
+
+
+it('evaluates only exact confirmed paths against distinct nonblank local labels', async () => {
+  const api = vi.mocked(analyzeSubfieldSql);
+  api.mockResolvedValueOnce({ pruning: {
+    entries: [
+      { ...target, path: '$.event.id', status: 'KEEP' },
+      { ...target, path: '$.event.type', status: 'UNKNOWN' },
+    ],
+    targets: [{ ...target, candidate_count: 2 }],
+  } });
+  render(<RequiredSubfieldsPage />);
+  fireEvent.click(screen.getByText('评测（选填）'));
+  fireEvent.change(screen.getByLabelText('人工确认的不可剪路径'), {
+    target: { value: ' $.event.id \r\n\r\n$.event.id\n$["event"]["id"]\n$.event.type' },
+  });
+  submit();
+
+  const result = within(await screen.findByRole('region', { name: '不可剪的亚字段' }));
+  expect(result.getByText('33.3%')).toBeInTheDocument();
+  expect(result.getByText('命中 / 标注：1 / 3')).toBeInTheDocument();
+  expect(result.getByText('50%')).toBeInTheDocument();
+  expect(api).toHaveBeenCalledTimes(1);
+  expect(api).toHaveBeenCalledWith({ sql, dialect: 'spark', pruning_targets: [target] });
+
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const saved = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+  try {
+    fireEvent.click(result.getByRole('button', { name: '复制结果' }));
+    expect(await result.findByRole('button', { name: '已复制' })).toBeInTheDocument();
+    expect(JSON.parse(writeText.mock.calls[0][0]).recall).toEqual({ hits: 1, labels: 3, rate: 1 / 3 });
+  } finally {
+    if (saved) Object.defineProperty(navigator, 'clipboard', saved);
+    else Reflect.deleteProperty(navigator, 'clipboard');
+  }
+});
+
+it('displays 0% when a nonempty label set has no confirmed exact hit', async () => {
+  vi.mocked(analyzeSubfieldSql).mockResolvedValueOnce({ pruning: {
+    entries: [{ ...target, path: '$.event.Id', status: 'KEEP' }],
+    targets: [{ ...target, candidate_count: 1 }],
+  } });
+  render(<RequiredSubfieldsPage />);
+  fireEvent.click(screen.getByText('评测（选填）'));
+  fireEvent.change(screen.getByLabelText('人工确认的不可剪路径'), { target: { value: '$.event.id' } });
+  submit();
+  const result = within(await screen.findByRole('region', { name: '不可剪的亚字段' }));
+  expect(result.getByText('0%')).toBeInTheDocument();
+  expect(result.getByText('命中 / 标注：0 / 1')).toBeInTheDocument();
+  expect(result.getByText('100%')).toBeInTheDocument();
+});
