@@ -1242,8 +1242,25 @@ def _spark_view_rebinding(statements):
             identity = statement.meta.get("pruning_export_task", 0), _table(table)
             repeated = repeated or identity in spellings
             spellings.setdefault(identity, set()).add(table.name)
-    # Only a real case-only collision needs another identity policy.
-    return repeated, {name for name, names in spellings.items() if len(names) > 1}
+    collisions = {name for name, names in spellings.items() if len(names) > 1}
+    temp_tasks = {task for task, _ in spellings}
+    for statement in statements:
+        task = statement.meta.get("pruning_export_task", 0)
+        if task not in temp_tasks:
+            continue
+        query = _result_query(statement)
+        if query is None:
+            continue
+        for table in query.find_all(exp.Table):
+            if len(table.parts) != 1 or DYNAMIC_NAMESPACE in table.meta:
+                continue
+            identity = task, _table(table)
+            declared = spellings.get(identity)
+            # A differently cased reference can bypass the temp view even if
+            # every declaration has the same spelling, and reach a real table.
+            if declared and table.name not in declared:
+                collisions.add(identity)
+    return repeated, collisions
 
 
 def collect_result_demands(statements, source, column, source_schemas=None,
@@ -1254,12 +1271,12 @@ def collect_result_demands(statements, source, column, source_schemas=None,
                                        selected_slots, script_complete, spark, default, exact_names)
 
     repeated, collisions = _spark_view_rebinding(statements) if spark else (False, ())
-    if not repeated:
+    if not repeated and not collisions:
         return walk(None)
     policies = [(), collisions] if collisions else [()]
-    results = [walk(default, exact) for exact in policies for default in (False, True)]
-    # With no exact SET, the initial session could store SQL or analyzed
-    # plans. Compare both executions rather than marking an entire carrier.
+    storage_modes = (False, True) if repeated else (None,)
+    results = [walk(default, exact) for exact in policies for default in storage_modes]
+    # Compare plausible bindings rather than marking an entire carrier.
     def key(read):
         return read["path"], read.get("root_null_test", False)
 
