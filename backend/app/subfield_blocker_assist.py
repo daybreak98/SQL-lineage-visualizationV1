@@ -113,7 +113,7 @@ def advise(report, *, rank=None):
     }
 
 
-def configured_ranker(environ=None, *, transport=None):
+def configured_chat(environ=None, *, transport=None):
     """Build a chat-completions adapter without calling it or logging its credentials."""
     env = os.environ if environ is None else environ
     url, model, key = (env.get(f"LINEAGE_ASSIST_{name}", "").strip()
@@ -128,24 +128,34 @@ def configured_ranker(environ=None, *, transport=None):
     except ValueError:
         return None
 
-    def rank(blockers):
+    def chat(system, payload, *, max_tokens=160):
         request = {
             "model": model,
-            "max_tokens": 160,
+            "max_tokens": max_tokens,
             "messages": [
-                {"role": "system", "content": "Prioritize fixes that unblock SQL analysis before missing pruning evidence. "
-                 "Return only a JSON object with the key order containing every supplied blocker code exactly once. "
-                 "Never add codes, SQL or pruning decisions."},
-                {"role": "user", "content": json.dumps({"blockers": blockers})},
+                {"role": "system", "content": system},
+                {"role": "user", "content": json.dumps(payload)},
             ],
         }
         with httpx.Client(timeout=4.0, follow_redirects=False, trust_env=False, transport=transport) as client:
             response = client.post(url, headers={"Authorization": f"Bearer {key}"}, json=request)
             response.raise_for_status()
-            return json.loads(response.json()["choices"][0]["message"]["content"])["order"]
+            return json.loads(response.json()["choices"][0]["message"]["content"])
+
+    return chat
+
+
+def configured_ranker(environ=None, *, transport=None):
+    chat = configured_chat(environ, transport=transport)
+    if chat is None:
+        return None
+
+    def rank(blockers):
+        return chat("Prioritize fixes that unblock SQL analysis before missing pruning evidence. "
+                    "Return only a JSON object with the key order containing every supplied blocker code exactly once. "
+                    "Never add codes, SQL or pruning decisions.", {"blockers": blockers})["order"]
 
     return rank
-
 
 def main():
     parser = argparse.ArgumentParser(description="只读整理解析卡点，不改原结论。")

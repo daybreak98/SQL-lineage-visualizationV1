@@ -39,3 +39,25 @@ python -m app.subfield_blocker_assist "C:/temp/error-response.json" --recover-ex
 保留每段原文及其既有设置、宏和查询，不改原请求或原回包；分别调用本机正式接口，
 在新报告的 `recovery` 中列出各任务回包。有的任务失败时单独标明，不冒充都恢复成功。
 这一步不需要 API Key，也不让模型参与拆分；单任务超限、标记不明或正式剪枝请求只给提示。
+
+## UDF 不知道用了哪些键：用同次运行的源码补证
+
+主流程先照常分析。有 UDF 不确定时，在本地准备该任务同版本的函数绑定及源码目录。
+例如 `C:/temp/udf-catalog.json` 内容：
+
+```json
+[{"name":"extract_id","registered_class":"example.Udf","version":"当前任务的实际部署版本","file":"functions.sql"}]
+```
+
+`file` 相对清单目录；必须是你核对过的该任务实际实现或等价的 SQL 定义，不填猜测版本。
+原请求保留完整 Hive SQL（含函数注册和剪枝目标），不必另列 UDF 依赖键。
+
+```powershell
+python -m app.subfield_udf_fallback "C:/temp/original-request.json" "C:/temp/udf-catalog.json"
+```
+
+助手用正式回包定位未解析函数，再核对实际注册类、查原定义。找到同版 SQL 宏时只取原文，
+使用原 SQL 和正式接口的 `udf_sql` 重算，报告 `recovered_keep`、来源与新回包。
+如果实现是 Java 等非 SQL 文件，加 `--use-model` 可让配置好的模型从源码定位入参、路径和源码行，
+并结合原 SQL 的实参绑定列出物理表列；这部分暂作补证线索，不伪装成经引擎验证的正式判定。
+没有同版实现时保持不确定；不会从函数名猜键或生成 SQL 实现后直接采信。

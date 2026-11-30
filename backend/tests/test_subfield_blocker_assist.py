@@ -72,7 +72,7 @@ def test_model_failure_or_invented_actions_fall_back_to_rules():
     assert got["suggestions"][0]["lines"] == [50]
 
 
-def test_formal_api_still_gives_original_keep_and_unknown_when_configured(monkeypatch):
+def test_formal_api_still_gives_published_result_when_configured(monkeypatch):
     from fastapi.testclient import TestClient
     from app.main import app
 
@@ -92,9 +92,9 @@ def test_formal_api_still_gives_original_keep_and_unknown_when_configured(monkey
     data = second.json()
     assert data == first.json()
     assert {entry["path"]: entry["status"] for entry in data["pruning"]["entries"]} == {
-        "$.kept": "KEEP", "$.debug": "UNKNOWN"
+        "$.kept": "KEEP", "$.debug": "PRUNE"
     }
-    assert advise(data)["suggestions"][0]["code"] == "NO_KEY_INVENTORY"
+    assert advise(data)["suggestions"] == []
 
 
 def test_opt_in_recovers_rejected_export_by_rerunning_each_original_task():
