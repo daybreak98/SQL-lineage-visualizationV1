@@ -66,8 +66,8 @@ class Value:
     exact: Origin | None = None
     generator_ports: frozenset[str] = frozenset()
     source_binding_status: str | None = None
-    # Every input is the result of a same-type native JSON string extraction.
-    union_json_text: bool = False
+    # None: type not proved; (): raw STRINGs; a parse hop: extracted JSON strings.
+    union_json_hops: tuple | None = None
 
 
 def combine(values, kind="DERIVED"):
@@ -182,11 +182,12 @@ def unquoted_relation_identity(relation, dialect):
 
 
 def binding_declarations(source_schemas, dialect):
-    """Only complete, evidenced caller declarations can prove column absence."""
+    """Only complete, evidenced caller declarations prove column absence or raw STRING type."""
     usable = {}
     ignored = {}
+    string_columns = {}
     if source_schemas is None:
-        return usable, ignored
+        return usable, ignored, string_columns
     if not isinstance(source_schemas, Mapping):
         raise TypeError("source_schemas must be a mapping or None")
     for relation, item in source_schemas.items():
@@ -209,6 +210,12 @@ def binding_declarations(source_schemas, dialect):
             ignored[relation] = "AMBIGUOUS_COLUMN_LIST"
             continue
         usable[relation] = (folded, {k: item[k] for k in ("complete", "version", "evidence")})
+        types = item.get("column_types")
+        if isinstance(types, Mapping):
+            declared = frozenset(col for col in cols if isinstance(dtype := types.get(col), str)
+                                 and dtype.isascii() and dtype.strip().upper() == "STRING")
+            if declared:
+                string_columns[relation] = declared
     if len(usable) > 1:
         aliases = {}
         for relation in usable:
@@ -224,7 +231,12 @@ def binding_declarations(source_schemas, dialect):
         ]
         if conflicts:
             raise SourceSchemaConflict(conflicts)
-    return usable, ignored
+        # Type evidence is never chosen between two spellings of the same table.
+        for names in aliases.values():
+            if len(names) > 1:
+                for name in names:
+                    string_columns.pop(name, None)
+    return usable, ignored, string_columns
 
 
 @dataclass(frozen=True)
@@ -444,7 +456,7 @@ class Analysis:
         self.macro_path_statement = None
         self.expanding_macros = set()
         self.json_builtin_overridden = False
-        self.declarations, self.ignored_schemas = binding_declarations(source_schemas, dialect)
+        self.declarations, self.ignored_schemas, self.string_columns = binding_declarations(source_schemas, dialect)
         self.ordered_star_receipts = {name: source_schemas[name].get("select_star_order")
                                       for name in self.declarations}
         self.allow_root_ordered_star = allow_root_ordered_star
@@ -1078,10 +1090,10 @@ class Analysis:
                 extra = (read(node.expression) if node.expression is not None
                          and not isinstance(node.expression, exp.JSONPath) else Value())
                 return combine((body, extra), "UNKNOWN")
-            if (body.union_json_text and clause in {"SELECT", "WHERE"}
+            if (body.union_json_hops is not None and clause in {"SELECT", "WHERE"}
                     and id(base_node) in self.union_occurrence_producers
                     and original_simple_json_path(self.sql, path_expression, tokens)):
-                origins = tuple(Origin(o.source, o.column, o.tokens + (("parse", "json"),) + tokens)
+                origins = tuple(Origin(o.source, o.column, o.tokens + body.union_json_hops + tokens)
                                 for o in body.inputs)
                 if record:
                     for origin in origins:
@@ -2071,6 +2083,23 @@ class Analysis:
         tokens = path_tokens(call.expression)
         return value.exact.tokens == tokens and original_simple_json_path(self.sql, call.expression, tokens)
 
+    def physical_string_version(self, scope, column):
+        """Use an exact typed declaration only on a direct physical table arm."""
+        if (type(column.this) is not exp.Identifier or column.this.quoted
+                or len(scope.selected_sources) != 1):
+            return None
+        relation, table = next(iter(scope.selected_sources.values()))
+        if (type(table) is not exp.Table or relation is not table
+                or not only_projection_args(table, {"this", "db", "catalog", "alias"})
+                or len(table.parts) < 2
+                or any(type(p) is not exp.Identifier or p.quoted or "." in p.name
+                       or not self.identifier_anchor(p, p.name) for p in table.parts)):
+            return None
+        source = ".".join(p.name for p in table.parts)
+        if column.name in self.string_columns.get(source, ()):
+            return self.declarations[source][1]["version"]
+        return None
+
     def positional_union_inputs(self, scope, outputs):
         node = scope.expression
         if (not isinstance(node, exp.Union) or node.args.get("distinct") is not False
@@ -2132,31 +2161,18 @@ class Analysis:
         for slot, (name, _) in enumerate(left, 1):
             # Do not combine unresolved slots or arbitrary computations that
             # may have only partial dependencies.
-            # Even when both are known, do not preserve either exact identity:
-            # set-level type coercion and branch selection are not modeled here.
+            # No single exact identity survives a set of branches. Keep separate
+            # origins only when their JSON carrier type is independently proved.
             values = [items[slot - 1][1] for items in bound]
             projections = [arm.expression.selects[slot - 1] for arm in branches]
             kind = ("UNION_VALUE" if len(branches) > 2 else "DERIVED") if all(
                 value.kind in supported for value in values) else "UNKNOWN"
-            merged[name] = combine(values, kind)
+            hops = None
             if (same_names and complete_bindings
                     and all(self.native_json_text_arm(arm, item, value)
                             for arm, item, value in zip(branches, projections, values, strict=True))):
                 # Native GET_JSON_OBJECT returns STRING in Hive and Spark.
-                merged[name] = replace(merged[name], union_json_text=True)
-            else:
-                unverified_type = True
-            # Slot identity follows the validated positional layout even when
-            # the selected value or its common runtime type is unknown.
-            item = branches[0].expression.selects[slot - 1]
-            self.mapping(self.scope_ids[scope], False, None, slot, name, item, merged[name])
-            self.mappings[-1]["union_branches"] = [
-                {"branch_slot": i, "producer": {"statement": self.statement,
-                 "scope": self.scope_ids[branch], "slot": slot},
-                 "branch_kind": values[i - 1].kind,
-                 "position": self.mapping_evidence(branch.expression.selects[slot - 1],
-                     bound[i - 1][slot - 1][0], projection_site=True)["position"]}
-                for i, branch in enumerate(branches, 1)]
+                hops = (("parse", "json"),)
             if same_names and complete_bindings and any(value.kind == "WHOLE_RAW" for value in values):
                 bare = [item.this if type(item) is exp.Alias else item for item in projections]
                 if all(
@@ -2168,6 +2184,27 @@ class Analysis:
                     for item, value, arm, projection in zip(bare, values, branches, projections, strict=True)
                 ):
                     self.union_readable_slots.add((scope, slot))
+                    if self.string_columns and all(value.kind == "WHOLE_RAW" for value in values):
+                        versions = {self.physical_string_version(arm, item)
+                                    for arm, item in zip(branches, bare, strict=True)}
+                        if len(versions) == 1 and None not in versions:
+                            hops = ()
+            merged[name] = combine(values, kind)
+            if hops is None:
+                unverified_type = True
+            else:
+                merged[name] = replace(merged[name], union_json_hops=hops)
+            # Slot identity follows the validated positional layout even when
+            # the selected value or its common runtime type is unknown.
+            item = branches[0].expression.selects[slot - 1]
+            self.mapping(self.scope_ids[scope], False, None, slot, name, item, merged[name])
+            self.mappings[-1]["union_branches"] = [
+                {"branch_slot": i, "producer": {"statement": self.statement,
+                 "scope": self.scope_ids[branch], "slot": slot},
+                 "branch_kind": values[i - 1].kind,
+                 "position": self.mapping_evidence(branch.expression.selects[slot - 1],
+                     bound[i - 1][slot - 1][0], projection_site=True)["position"]}
+                for i, branch in enumerate(branches, 1)]
         if unverified_type:
             self.unknown("UNION_ALL_TYPE_COERCION_UNVERIFIED", node)
         return merged

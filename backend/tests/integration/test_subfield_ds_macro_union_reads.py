@@ -4,9 +4,9 @@ from fastapi.testclient import TestClient
 from app.main import app
 
 
-def analyze(sql, dialect="spark"):
+def analyze(sql, dialect="spark", **inputs):
     with TestClient(app) as client:
-        response = client.post("/api/sql/subfield-lineage", json={"sql": sql, "dialect": dialect})
+        response = client.post("/api/sql/subfield-lineage", json={"sql": sql, "dialect": dialect, **inputs})
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -101,5 +101,48 @@ def test_unproven_arm_type_does_not_treat_set_conversion_as_identity():
     facts = analyze(union_read("CAST(b.payload AS STRING)"), "hive")
     extracts = {(read["source"], read["path"]) for read in facts["uses"] if read["kind"] == "EXTRACT"}
     assert extracts == {("db.a", "$.parcel")}
+    assert {"UNION_ALL_TYPE_COERCION_UNVERIFIED", "UNKNOWN_JSON_INPUT"} <= {
+        gap["code"] for gap in facts["unknowns"]}
+
+
+RAW_UNION = ("SELECT get_json_object(x.p,'$.k') AS picked "
+             "FROM (SELECT p FROM db.a UNION ALL SELECT p FROM db.b) x")
+
+
+def source_schema(datatype="STRING", **overrides):
+    return {"columns": ["p"], "complete": True, "version": "snapshot-1", "evidence": "catalog snapshot",
+            "column_types": {"p": datatype}, **overrides}
+
+
+def physical_extracts(facts):
+    return {(read["source"], read["column"], read["path"]) for read in facts["uses"]
+            if read["kind"] == "EXTRACT"}
+
+
+@pytest.mark.parametrize("dialect", ["hive", "spark"])
+def test_raw_union_with_two_same_version_string_columns(dialect):
+    facts = analyze(RAW_UNION, dialect, source_schemas={"db.a": source_schema(), "db.b": source_schema("string")},
+                    pruning_targets=[{"source": "db.a", "column": "p", "paths": ["$.spare"]}])
+    expected = {("db.a", "p", "$.k"), ("db.b", "p", "$.k")}
+    assert physical_extracts(facts) == expected
+    assert {(row["source"], row["column"], row["path"]) for row in output(facts, "picked")["inputs"]} == expected
+    assert not {"UNION_ALL_TYPE_COERCION_UNVERIFIED", "UNKNOWN_JSON_INPUT"} & {
+        gap["code"] for gap in facts["unknowns"]}
+    assert not facts["pruning"]["targets"][0]["inventory_complete"]
+    assert facts["pruning"]["entries"][0]["status"] == "UNKNOWN"
+    assert "NO_KEY_INVENTORY" in facts["pruning"]["entries"][0]["gaps"]
+
+
+@pytest.mark.parametrize("schemas", [
+    None,
+    {"db.a": source_schema(), "db.b": source_schema("BIGINT")},
+    {"db.a": source_schema(), "db.b": source_schema(column_types=None)},
+    {"db.a": source_schema(), "db.b": source_schema(version="snapshot-2")},
+    {"db.a": source_schema(), "db.b": source_schema(evidence=" ")},
+    {"db.a": source_schema(), "db.b": source_schema(column_types={"P": "STRING"})},
+], ids=["no-metadata", "non-string", "missing-type", "different-snapshots", "no-evidence", "wrong-column-name"])
+def test_raw_union_without_a_matching_type_receipt_stays_unknown(schemas):
+    facts = analyze(RAW_UNION, "hive", source_schemas=schemas)
+    assert not physical_extracts(facts)
     assert {"UNION_ALL_TYPE_COERCION_UNVERIFIED", "UNKNOWN_JSON_INPUT"} <= {
         gap["code"] for gap in facts["unknowns"]}

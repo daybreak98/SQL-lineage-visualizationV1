@@ -23,6 +23,9 @@ class SourceSchema(BaseModel):
     evidence: str = ""
     select_star_order: dict | None = None
     json_paths: dict[str, list[str]] | None = None
+    column_types: dict[str, str] | None = Field(
+        default=None, description="Physical column names and types from this schema snapshot; not a JSON key inventory."
+    )
 
 
 class ProtectedOutput(BaseModel):
@@ -145,8 +148,7 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
 
     from app.services.subfield import SourceSchemaConflict, analyze_subfields
 
-    schemas = {relation: schema.model_dump(exclude={"json_paths", "select_star_order"}
-                                           if schema.select_star_order is None else {"json_paths"})
+    schemas = {relation: schema.model_dump(exclude={"json_paths"}, exclude_none=True)
                for relation, schema in (request.source_schemas or {}).items()}
     # The legacy mention-level analyzer keeps its existing admission budget.
     if len(request.sql) > MAX_SQL_CHARS:
