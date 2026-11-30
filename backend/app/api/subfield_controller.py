@@ -186,6 +186,7 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
     scope_request = request.protected_outputs is None and not request.include_two_step_evidence
     automatic_scope = scope_enabled and scope_request and _has_insert_token(request.sql)
     function_capture = None
+    function_block = None
     if request.function_binding_receipt_id is not None and not automatic_scope:
         from app.services.subfield_function_observation import begin
 
@@ -237,6 +238,20 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
             if lexical_protection:
                 hooks["allow_root_ordered_star"] = False
             result = analyze_subfields(request.sql, request.dialect, schemas, **hooks)
+            if function_capture is not None and function_capture.is_concat:
+                def replay_concat(verified):
+                    # Keep observations tied to one analysis run even when write observers are enabled.
+                    replay_scope = type(write_scope)() if write_scope is not None else None
+                    replay_hooks = ({"observe_bound_query": replay_scope.observe_query,
+                                     "observe_statement": replay_scope.observe_statement}
+                                    if replay_scope is not None else {})
+                    facts = analyze_subfields(request.sql, request.dialect, schemas,
+                                              verified_concat=verified, **replay_hooks)
+                    return facts, replay_scope
+
+                accepted = function_capture.result(result, replay_verified_concat=replay_concat)
+                if accepted is not None:
+                    (result, write_scope), function_block = accepted
         except SourceSchemaConflict as exc:
             raise HTTPException(status_code=422, detail={
                 "code": "CONFLICTING_SOURCE_SCHEMAS", "relations": exc.relations,
@@ -302,7 +317,8 @@ def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http
                           "message": "Import the already-rendered SQL to analyze its active branch.",
                       }]}
     if function_capture is not None:
-        function_block = function_capture.result(result)
+        if not function_capture.is_concat:
+            function_block = function_capture.result(result)
         if function_block is not None:
             name = "builtin_concat_path_evidence" if function_capture.is_concat else "udf_output_path_evidence"
             result = {**result, name: function_block}

@@ -238,7 +238,7 @@ class Capture:
         if len(candidates) == 1:
             self.site = candidates[0]
 
-    def result(self, facts):
+    def result(self, facts, *, replay_verified_concat=None):
         site = self.concat_site if self.is_concat else self.site
         if (site is None or facts["coverage"].get("parsed") is not True
                 or facts["coverage"].get("partial") or facts["coverage"].get("sql_sha256") != self.digest
@@ -246,6 +246,17 @@ class Capture:
                 or any(x["statement"] is None for x in facts["unknowns"])):
             return None
         consumer = self._project_concat if self.is_concat else self._project
+        if self.is_concat and replay_verified_concat is not None:
+            from app.services.subfield import VerifiedConcatPath
+
+            def consumer(live):
+                block = self._project_concat(live)
+                if block is None:
+                    return None
+                verified = VerifiedConcatPath(self.digest, self.concat_site,
+                                             tuple((p["kind"], p["value"]) for p in block["path_typed"]))
+                return replay_verified_concat(verified), block
+
         return consume_current(self.authority, self.managed, self.digest, self.dialect, consumer)
 
     def _project_concat(self, live):

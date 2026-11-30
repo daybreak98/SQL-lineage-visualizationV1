@@ -33,6 +33,14 @@ class ConcatLiteralSite:
 
 
 @dataclass(frozen=True)
+class VerifiedConcatPath:
+    """Request-local proof supplied by the live function authority."""
+    sql_sha256: str
+    site: ConcatLiteralSite
+    tokens: tuple[tuple[str, str | int], ...]
+
+
+@dataclass(frozen=True)
 class Origin:
     source: str
     column: str
@@ -452,6 +460,7 @@ class Analysis:
         self.fixed_map_overridden = False
         self.allow_multi_coalesce = False
         self.on_concat_literal_site = None
+        self.verified_concat = None
         self.allow_concat_literal_site = False
         self.concat_literal_sites = set()
         self.source_string_tokens = None
@@ -610,7 +619,9 @@ class Analysis:
         site = ConcatLiteralSite(self.statement, (start, end), (outer_start, outer_end), tuple(args))
         if site not in self.concat_literal_sites:
             self.concat_literal_sites.add(site)
-            self.on_concat_literal_site(site)
+            if self.on_concat_literal_site is not None:
+                self.on_concat_literal_site(site)
+        return site
 
     def located_evidence(self, node):
         evidence = self.evidence(node)
@@ -1089,8 +1100,15 @@ class Analysis:
             # resolved Spark builtin. Do not treat it as an ordinary path.
             tokens = path_tokens(path_expression)
             builtin = self.is_unqualified_builtin(node, "get_json_object")
-            if record and builtin and tokens is None and body.exact is not None:
-                self.observe_concat_literal_site(node, path_expression)
+            bound_concat = None
+            if ((record or self.verified_concat is not None) and builtin
+                    and tokens is None and body.exact is not None):
+                site = self.observe_concat_literal_site(node, path_expression)
+                if (self.verified_concat is not None and site == self.verified_concat.site
+                        and clause in {"SELECT", "WHERE"}
+                        and body.source_binding_status == "SQL_NAMED_RELATION_COLUMN"):
+                    bound_concat = site
+                    tokens = self.verified_concat.tokens
             candidate = None
             if (tokens is None and builtin and self.dialect == "spark" and body.exact is not None
                     and isinstance(node.expression, exp.Concat)
@@ -1151,6 +1169,12 @@ class Analysis:
                     ordered = self.ordered_star_references.get(id(base_node))
                     extra = {"named_source_binding": binding} if binding else (
                         {"ordered_star_binding": ordered} if ordered else {})
+                    if bound_concat is not None:
+                        start, end = bound_concat.concat_span
+                        extra["json_path_expression_position"] = {"start": start, "end": end}
+                        extra["json_path_argument_positions"] = [
+                            {"start": arg.span[0], "end": arg.span[1]} for arg in bound_concat.arguments
+                        ]
                     self.use(origin, role, clause, "EXTRACT", node, **extra)
             return Value((origin,), body.slots, "EXTRACT", origin, body.generator_ports, body.source_binding_status)
         if isinstance(node, exp.If):
@@ -2298,9 +2322,10 @@ class Analysis:
             # The single statement shape is only a prerequisite to correlate
             # original locations, never proof of the current registry state.
             self.allow_concat_literal_site = (
-                self.on_concat_literal_site is not None
+                (self.on_concat_literal_site is not None or self.verified_concat is not None)
                 and self.dialect == "spark" and declaration is None
                 and isinstance(only_statement, (exp.Query, exp.Create, exp.Insert))
+                and not any(tag in self.sql for tag in ("${", "{%", "{{"))
                 and not any(w.args.get("udfs") for w in only_statement.find_all(exp.With))
             )
         # A script prefix can change function registration. Do not infer a
@@ -2649,7 +2674,7 @@ class Analysis:
 
 def analyze_subfields(sql: str, dialect: str = "spark", source_schemas: Mapping | None = None, *,
                       observe_bound_query=None, observe_statement=None, allow_root_ordered_star=True,
-                      observe_concat_literal_site=None) -> dict:
+                      observe_concat_literal_site=None, verified_concat: VerifiedConcatPath | None = None) -> dict:
     """Return SQL-level facts; complete caller declarations can rule out source columns."""
     if dialect not in {"spark", "hive"}:
         raise ValueError("dialect must be 'spark' or 'hive'")
@@ -2659,4 +2684,7 @@ def analyze_subfields(sql: str, dialect: str = "spark", source_schemas: Mapping 
     if observe_statement is not None:
         analysis.on_statement = lambda *args: observe_statement(analysis, *args)
     analysis.on_concat_literal_site = observe_concat_literal_site
+    if (dialect == "spark" and type(verified_concat) is VerifiedConcatPath
+            and verified_concat.sql_sha256 == hashlib.sha256(sql.encode("utf-8")).hexdigest()):
+        analysis.verified_concat = verified_concat
     return analysis.run()
