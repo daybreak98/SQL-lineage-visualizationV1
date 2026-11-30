@@ -8,7 +8,7 @@ from sqlglot.errors import OptimizeError, SqlglotError
 from sqlglot.jsonpath import parse as parse_path
 from sqlglot.optimizer.scope import Scope, build_scope
 
-from app.services.subfield_result_parser import projection_explode
+from app.services.subfield_result_parser import projection_explode, projection_json_tuple
 from app.services.subfield_template_relations import DYNAMIC_NAMESPACE, possibly_names_source
 
 from app.services.subfield_branch_guards import (
@@ -227,29 +227,39 @@ class _OutputSlot:
     name: str | None
     projection: exp.Expression
     position_only: bool = False
+    tuple_index: int | None = None
+
+
+def _is_projected_generator(projection):
+    return ("pruning_select_explode_rows" in projection.meta
+            or "pruning_select_json_tuple" in projection.meta)
 
 
 def _output_slots(query):
     for projection in query.selects:
-        proof = projection.meta.get("pruning_select_explode_rows")
-        generator = projection_explode(projection) if proof is not None else None
-        if generator is None:
+        if not _is_projected_generator(projection):
             yield _OutputSlot(None if projection.is_star else projection.alias_or_name, projection)
             continue
 
         # SQLGlot stores a generator as one projection; Spark exports
-        # one or more columns. Only a proved array has these default names.
-        positional = proof in {"fixed", "input"} and isinstance(generator, exp.Posexplode)
+        # one or more columns. Default names require a proved output schema.
+        proof = projection.meta.get("pruning_select_explode_rows")
+        positional = proof in {"fixed", "input"} and isinstance(projection_explode(projection), exp.Posexplode)
+        call = projection_json_tuple(projection) if projection.meta.get("pruning_select_json_tuple") else None
+        keys = call.meta.get("pruning_json_tuple_keys") if call is not None else None
         if isinstance(projection, exp.Aliases):
             names = [alias.name for alias in projection.expressions]
         elif projection.alias:
             names = [projection.alias]
+        elif keys is not None:
+            names = [f"c{i}" for i in range(len(keys))]
         elif proof in {"fixed", "input"}:
             names = ["pos", "col"] if positional else ["col"]
         else:
             names = [None]
         for index, name in enumerate(names):
-            yield _OutputSlot(name, projection, positional and len(names) == 2 and index == 0)
+            tuple_index = index if keys is not None and len(names) == len(keys) else None
+            yield _OutputSlot(name, projection, positional and len(names) == 2 and index == 0, tuple_index)
 
 
 class _Walker:
@@ -468,12 +478,15 @@ class _Walker:
             if any(out.name is None for out in outputs):
                 return False
             if isinstance(slot, str):
-                matches = [out.projection for name, out in zip(self.names(branch), outputs) if name == slot]
+                matches = [out for name, out in zip(self.names(branch), outputs) if name == slot]
             elif isinstance(slot, int) and 0 <= slot < len(outputs):
-                matches = [outputs[slot].projection]
+                matches = [outputs[slot]]
             else:
                 return False
-            if len(matches) != 1 or not self._is_plain_text_value(matches[0]):
+            if len(matches) != 1:
+                return False
+            out = matches[0]
+            if out.tuple_index is None and not self._is_plain_text_value(out.projection):
                 return False
         return True
 
@@ -515,29 +528,15 @@ class _Walker:
             if keys is None:
                 self.value(call, scope, (), "opaque", evidence, reason)
                 return
-            args = call.expressions
             names = self.names(scope)
-            for n, (field, possible_keys) in enumerate(zip(args[1:], keys)):
-                if slot not in (None, n, names[n] if n < len(names) else None):
-                    continue
-                if possible_keys is None:
-                    self.extract(args[0], field, scope, path, mode, evidence or call, reason, key_literal=True,
-                                 json_text_result=True, native_path_gap=((), "dynamic_json_key"))
-                    continue
-                single = len(possible_keys) == 1
-                gap_mode = (_GAP_WITHOUT_TEXT_PROOF if mode in {_READ_WITHOUT_TEXT_PROOF, _GAP_WITHOUT_TEXT_PROOF}
-                            else "gap")
-                for key in possible_keys:
-                    self.extract(args[0], exp.Literal.string(key), scope, path, mode if single else gap_mode,
-                                 evidence or call, reason if single else JSON_TUPLE_ESCAPE_GAP,
-                                 key_literal=True, json_text_result=True)
+            for n in range(len(keys)):
+                if slot in (None, n, names[n] if n < len(names) else None):
+                    self._json_tuple_slot(call, n, scope, path, mode, evidence, reason)
             return
         if not isinstance(query, exp.Select):
             return
         outputs = list(_output_slots(query))
-        renamed_generator = scope.outer_columns and any(
-            "pruning_select_explode_rows" in out.projection.meta for out in outputs
-        )
+        renamed_generator = scope.outer_columns and any(_is_projected_generator(out.projection) for out in outputs)
         unbound_rename = renamed_generator and (
             len(outputs) != len(scope.outer_columns) or any(out.name is None for out in outputs)
         )
@@ -571,9 +570,34 @@ class _Walker:
                     self.relation(relation, slot, path, "gap" if explicit or any(star.args.values()) else mode,
                                   evidence or p, reason)
             elif slot is None or slot == n or n in explicit:
-                self.value(p, scope, path, mode, evidence, reason)
+                self._projected_value(out, scope, path, mode, evidence, reason)
             elif isinstance(slot, str) and out.name is None:
                 self.value(p, scope, path, "opaque", evidence, reason)
+
+    def _projected_value(self, out, scope, path, mode, evidence, reason, *, alias_operand=False):
+        if out.position_only:
+            return
+        p = out.projection
+        if out.tuple_index is not None:
+            self._json_tuple_slot(projection_json_tuple(p), out.tuple_index, scope, path, mode, evidence, reason)
+            return
+        value = p.this if alias_operand and isinstance(p, exp.Alias) else p
+        self.value(value, scope, path, mode, evidence, reason)
+
+    def _json_tuple_slot(self, call, index, scope, path, mode, evidence, reason):
+        args = call.expressions
+        possible_keys = call.meta["pruning_json_tuple_keys"][index]
+        if possible_keys is None:
+            self.extract(args[0], args[index + 1], scope, path, mode, evidence or call, reason, key_literal=True,
+                         json_text_result=True, native_path_gap=((), "dynamic_json_key"))
+            return
+        single = len(possible_keys) == 1
+        gap_mode = (_GAP_WITHOUT_TEXT_PROOF if mode in {_READ_WITHOUT_TEXT_PROOF, _GAP_WITHOUT_TEXT_PROOF}
+                    else "gap")
+        for key in possible_keys:
+            self.extract(args[0], exp.Literal.string(key), scope, path, mode if single else gap_mode,
+                         evidence or call, reason if single else JSON_TUPLE_ESCAPE_GAP,
+                         key_literal=True, json_text_result=True)
 
     def qualified_col(self, node, scope, path, mode, evidence, reason):
         name, qualifier = _name(node.name), _name(node.table)
@@ -698,7 +722,7 @@ class _Walker:
             aliases = [out for out in _output_slots(scope.expression)
                        if out.name is not None and _name(out.name) == name and (
                            isinstance(out.projection, exp.Alias)
-                           or "pruning_select_explode_rows" in out.projection.meta
+                           or _is_projected_generator(out.projection)
                        )]
             if aliases:
                 # GROUP BY resolves an existing input before a SELECT alias.
@@ -710,11 +734,8 @@ class _Walker:
                 group_input_proven = reason == "group_control" and True in bindings
                 if not group_input_proven:
                     for out in aliases:
-                        if not out.position_only:
-                            p = out.projection
-                            value = p.this if isinstance(p, exp.Alias) else p
-                            self.value(value, scope, path, "gap" if input_possible else mode,
-                                       evidence or node, reason)
+                        self._projected_value(out, scope, path, "gap" if input_possible else mode,
+                                              evidence or node, reason, alias_operand=True)
                 if not input_possible:
                     return
                 alias_collision = not group_input_proven
@@ -911,6 +932,11 @@ class _Walker:
             self.rows(branch, mode)
         if isinstance(query, exp.Select):
             for projection in query.selects:
+                if projection.meta.get("pruning_select_json_tuple"):
+                    call = projection_json_tuple(projection)
+                    if not self.native_json_tuple(call):
+                        self.value(projection, scope, (), "opaque", projection, "projection_generator_row_control")
+                    continue
                 proof = projection.meta.get("pruning_select_explode_rows")
                 if proof is None or proof == "fixed":
                     continue

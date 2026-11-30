@@ -742,10 +742,34 @@ def _mark_native_json_tuples(node, sql, *, spark, keep_sql_escapes):
         if (aliases and len(aliases) == len(call.expressions) - 1
                 and len({name.casefold() for name in aliases}) == len(aliases)):
             # A known slot emits SQL text for one literal JSON key, not a path.
-            call.meta["pruning_json_tuple_keys"] = tuple(
-                _written_tuple_keys(field, sql, spark=spark, keep_sql_escapes=keep_sql_escapes)
-                for field in call.expressions[1:]
-            )
+            call.meta["pruning_json_tuple_keys"] = _tuple_key_proof(call, sql, spark, keep_sql_escapes)
+
+
+def _tuple_key_proof(call, sql, spark, keep_sql_escapes):
+    return tuple(_written_tuple_keys(field, sql, spark=spark, keep_sql_escapes=keep_sql_escapes)
+                 for field in call.expressions[1:])
+
+
+def projection_json_tuple(projection):
+    call = _projection_call(projection)
+    if isinstance(call, exp.Dot):
+        # Still a possible generator, but the caller cannot prove an
+        # unqualified builtin from a qualified SQL call.
+        call = call.expression
+    return call if type(call) is exp.Anonymous and call.name.lower() == "json_tuple" else None
+
+
+def _spark_select_json_tuples(node, sql, *, native, keep_sql_escapes):
+    native &= not any(w.args.get("udfs") for w in node.find_all(exp.With))
+    for select in node.find_all(exp.Select):
+        for projection in select.selects:
+            call = projection_json_tuple(projection)
+            if call is None:
+                continue
+            projection.meta["pruning_select_json_tuple"] = True
+            if (native and _original_call_is(call, sql, "json_tuple")
+                    and len(call.expressions) >= 2 and not any(arg.is_star for arg in call.expressions)):
+                yield call, _tuple_key_proof(call, sql, True, keep_sql_escapes)
 
 
 # Retain only Spark schemas exercised by the bounded non-OUTER row rule.
@@ -810,10 +834,15 @@ def _fixed_spark_explode_keys(node, sql):
             yield lateral, key
 
 
-def projection_explode(projection):
+def _projection_call(projection):
     while isinstance(projection, (exp.Alias, exp.Aliases, exp.Paren)):
         projection = projection.this
-    return projection if isinstance(projection, exp.Explode) else None
+    return projection
+
+
+def projection_explode(projection):
+    call = _projection_call(projection)
+    return call if isinstance(call, exp.Explode) else None
 
 
 def _spark_select_explode_rows(node, sql, *, prove_shape):
@@ -1062,6 +1091,7 @@ def parse_result_statements(
     results = []
     fixed_explode_keys = []
     select_explode_proofs = []
+    select_tuple_proofs = []
     rebound_functions = {}
     pending_drops = []
     routing_scopes = {}
@@ -1175,9 +1205,16 @@ def parse_result_statements(
                                and "get_json_object" not in macros and "get_json_object" not in function_bindings)
                 if (hive or spark) and native_json:
                     _mark_json_text_extractions(node, sql)
-                if ((hive or spark) and external_complete and not unresolved_function_ddl
-                        and "json_tuple" not in macros and "json_tuple" not in function_bindings):
+                native_tuple = (external_complete and not unresolved_function_ddl
+                                and "json_tuple" not in macros and "json_tuple" not in function_bindings)
+                if (hive or spark) and native_tuple:
                     _mark_native_json_tuples(node, sql, spark=spark, keep_sql_escapes=spark_keep_sql_escapes)
+                if spark:
+                    select_tuple_proofs.extend(
+                        (task, call, keys) for call, keys in _spark_select_json_tuples(
+                            node, sql, native=native_tuple, keep_sql_escapes=spark_keep_sql_escapes,
+                        )
+                    )
                 if spark and complete and not udf_sql and not unresolved_function_ddl and not any(
                     name in macros or name in function_bindings for name in _EXPLODE_ROW_BUILTINS
                 ):
@@ -1266,4 +1303,8 @@ def parse_result_statements(
         for task, projection, proof in select_explode_proofs:
             if not rebound_functions.get(task, set()).intersection(_SELECT_EXPLODE_BINDINGS):
                 projection.meta["pruning_select_explode_rows"] = proof
+    for task, call, keys in select_tuple_proofs:
+        if "json_tuple" not in rebound_functions.get(task, ()):
+            call.meta["pruning_native_json_tuple"] = True
+            call.meta["pruning_json_tuple_keys"] = keys
     return results, complete
