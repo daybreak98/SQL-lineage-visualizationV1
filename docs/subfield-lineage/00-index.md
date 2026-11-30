@@ -30,6 +30,7 @@
 | `12-deep-probe.md` | **深度探查（第三批）**：坐标语义不统一（TUPLE 定位不到函数）、确定性与健壮性实测、compose 契约评估 |
 | `13-capability-matrix-regression-attribution.md` | **深度探查（第四批）**：16 形状能力矩阵（仅 3 种非 ETL 形状可出结论）、3 个红测试逐提交归因、安全红线运行时验证 |
 | `15-production-corpus-recall.md` | **深度探查（第五批）**：三包生产语料 727 文件全量实测，原样解析 81% / 字面召回 46% / 结论 0；新增 ingest 三重失配与事实层 81% 条件召回两个 P0 |
+| `16-production-shapes-capability.md` | **生产形态 × 能力矩阵**：8 形态 3 能解/3 部分/2 不能解；新 P0-C 64KB 上限（53% 键读取零分析）、P0-D 任务切分 22 倍、P0-E macro 宏体、P0-F UNION 分支、P0-G 状态恒未完成 |
 | `CONTRIBUTING.md` | **写作与推送约定**：并发、命名、脱敏、证据口径、推送自检 |
 | `11-functional-defects.md` | **19 项功能缺陷**（2 类 500 崩溃、一处路径作废全表、布局提示误拒、多目标缺失、假值、规模与契约） |
 
