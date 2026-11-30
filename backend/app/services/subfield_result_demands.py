@@ -581,6 +581,12 @@ class _Walker:
                 for struct in spark_generator_array(call).expressions:
                     self.value(struct.expressions[index].expression, scope, path, mode, evidence or call, reason)
                 return
+            if index is not None and contract.values == "tvf_array":
+                # The value is an element, not the original array; do not
+                # treat a later JSON path as a selector on that original input.
+                self.value(spark_generator_array(call), scope, (), "opaque" if path else mode,
+                           evidence or call, reason)
+                return
             if index is not None and contract.values == "stack":
                 for value in call.expressions[index::len(contract.columns)]:
                     self.value(value, scope, path, mode, evidence or call, reason)
@@ -940,10 +946,19 @@ class _Walker:
                 contract = spark_generator_contract(projection)
                 if contract is None or contract.rows == "fixed":
                     continue
-                reason = "projection_generator_row_control"
-                if contract.rows == "input":
+                reason = ("table_generator_row_control" if projection.meta.get("pruning_from_generator")
+                          else "projection_generator_row_control")
+                if contract.rows in {"input", "scalar_value", "scalar_rows"}:
                     generator = spark_generator_call(projection)
-                    self.value(spark_generator_array(generator).this, scope, (), mode, generator, reason)
+                    arg = spark_generator_array(generator)
+                    if contract.rows == "input":
+                        self.value(arg.this, scope, (), mode, generator, reason)
+                    elif contract.rows == "scalar_value":
+                        self.value(arg, scope, (), mode, generator, reason)
+                    elif (query_scope := self.scopes.get(id(arg.this))) is not None:
+                        self.rows(query_scope, mode)
+                    else:
+                        self.note((), generator, reason, True)
                 else:
                     self.value(projection, scope, (), "opaque", projection, reason)
         if query.args.get("distinct") or isinstance(query, (exp.Except, exp.Intersect)):

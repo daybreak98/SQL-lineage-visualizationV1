@@ -5,7 +5,7 @@ endpoint continues to parse original SQL using its own provenance rules.
 """
 
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 
 import sqlglot
@@ -772,7 +772,8 @@ _SPARK_GENERATOR_META = "pruning_spark_select_generator"
 @dataclass(frozen=True)
 class _SparkGeneratorContract:
     """Independent proofs of row count and physical output slots."""
-    rows: str = "opaque"   # fixed, input (original JSON carrier), or opaque
+    # A FROM generator can also demand a scalar argument's value or just its rows.
+    rows: str = "opaque"
     columns: tuple[str, ...] | None = None
     values: str = "opaque"
     has_position: bool = False
@@ -803,8 +804,7 @@ def _fixed_explode_json_key(read, sql):
     return None
 
 
-def _fixed_spark_explode_input(generator, sql):
-    array = generator.this
+def _fixed_spark_explode_array(array, sql):
     if type(array) is exp.RegexpSplit:
         name, argument_ok = "split", lambda text: text == ","
     elif type(array) is exp.FromJson:
@@ -831,7 +831,7 @@ def _fixed_spark_explode_keys(node, sql):
                 or len(lateral.alias_column_names) != 1 or type(generator) is not exp.Explode or generator.expressions
                 or not _original_call_is(generator, sql, "explode")):
             continue
-        if key := _fixed_spark_explode_input(generator, sql):
+        if key := _fixed_spark_explode_array(generator.this, sql):
             yield lateral, key
 
 
@@ -842,7 +842,7 @@ def spark_generator_call(projection):
 
 
 def spark_generator_array(call):
-    return call.expressions[0] if isinstance(call, exp.Anonymous) else call.this
+    return call.expressions[0] if isinstance(call, (exp.Anonymous, exp.Tuple)) else call.this
 
 
 def _safe_generator_text(value, sql):
@@ -865,7 +865,7 @@ def _explode_contract(call, sql, name):
             and all(_safe_generator_text(value, sql) for value in array.expressions)):
         return _SparkGeneratorContract("fixed", columns, "expression", positional,
                                        bindings=frozenset({name, "array", "get_json_object"}))
-    if _fixed_spark_explode_input(call, sql):
+    if _fixed_spark_explode_array(array, sql):
         return _SparkGeneratorContract("input", columns, "expression", positional,
                                        bindings=frozenset({name, "split", "from_json", "get_json_object"}))
     # Preserve normal value tracing for a verified native explode even
@@ -951,6 +951,71 @@ def _spark_select_generators(node, sql, *, prove_shape, native_tuple, keep_sql_e
             # Track the owning slot, since rewriting a same-name macro can
             # replace the original expression (and its metadata) entirely.
             yield select, index, call, proof
+
+
+def _spark_from_generator_proof(table, sql, *, prove_shape, native_tuple, keep_sql_escapes):
+    if any(value is not None and value is not False and value != []
+           for key, value in table.args.items() if key not in {"this", "alias", "joins"}):
+        return None
+    call = table.this
+    proof = _spark_generator_proof(call, sql, prove_shape=prove_shape,
+                                   native_tuple=native_tuple, keep_sql_escapes=keep_sql_escapes)
+    if proof is None or not isinstance(call, exp.Explode):
+        return proof
+    if proof.columns is not None:
+        return replace(proof, values="tvf_array")
+
+    # A scalar subquery may supply a verified array. Its WHERE/LIMIT still
+    # determine whether the value exists, even for a fixed-size array.
+    scalar = call.this
+    if not isinstance(scalar, exp.Subquery) or not isinstance(scalar.this, exp.Select):
+        return proof
+    projections = scalar.this.selects
+    if len(projections) != 1 or projections[0].is_star:
+        return proof
+    array = projections[0].unalias()
+    if (_literal_generator_array(array, sql)
+            and all(_safe_generator_text(item, sql) for item in array.expressions)):
+        rows, bindings = "scalar_rows", {"array", "get_json_object"}
+    elif _fixed_spark_explode_array(array, sql):
+        rows, bindings = "scalar_value", {"split", "from_json", "get_json_object"}
+    else:
+        return proof
+    positional = isinstance(call, exp.Posexplode)
+    return replace(proof, rows=rows, columns=("pos", "col") if positional else ("col",),
+                   values="tvf_array", has_position=positional, bindings=proof.bindings | bindings)
+
+
+def _spark_from_generators(node, sql, *, prove_shape, native_tuple, keep_sql_escapes):
+    if any(w.args.get("udfs") for w in node.find_all(exp.With)):
+        prove_shape = native_tuple = False
+    # Bottom up: moving an outer call's arguments must not strand a nested
+    # table function or a scope already made visible inside those arguments.
+    for table in reversed(list(node.find_all(exp.Table))):
+        if (not isinstance(table.this, exp.Func) or table.arg_key != "this"
+                or not isinstance(table.parent, (exp.From, exp.Join, exp.Subquery))):
+            continue
+        proof = _spark_from_generator_proof(table, sql, prove_shape=prove_shape,
+                                            native_tuple=native_tuple, keep_sql_escapes=keep_sql_escapes)
+        call = table.this
+        args = list(call.expressions) if proof is not None and proof.values == "stack" else list(call.iter_expressions())
+        relation_args = {key: value for key, value in table.args.items()
+                         if key != "this" and key in exp.Subquery.arg_types and value is not None}
+        # An unmodeled modifier cannot provide an exact shape, but its
+        # expressions can still be dependencies of the consumed relation.
+        for key, value in table.args.items():
+            if key not in relation_args and key not in {"this", "db", "catalog"}:
+                args.extend(expr for expr in (value if isinstance(value, list) else [value])
+                            if isinstance(expr, exp.Expr))
+        # SQLGlot treats Table(...) as a physical source and also stops at
+        # UDTF expressions. Give its arguments an ordinary, private SELECT
+        # scope for analysis only; original SQL is not rewritten or emitted.
+        projection = exp.Tuple(expressions=list(args))
+        projection.meta.update(call.meta)
+        projection.meta["pruning_from_generator"] = True
+        inner = exp.Select(expressions=[projection])
+        table.replace(exp.Subquery(this=inner, **relation_args))
+        yield inner, 0, projection, proof
 
 
 def _mark_template_references(node):
@@ -1297,12 +1362,13 @@ def parse_result_statements(
                     fixed_explode_keys.extend((task, lateral, key)
                                               for lateral, key in _fixed_spark_explode_keys(node, sql))
                 if spark:
-                    select_generators.extend(
-                        (task, select, slot, call, proof) for select, slot, call, proof in _spark_select_generators(
-                            node, sql, prove_shape=complete and not udf_sql and not unresolved_function_ddl,
-                            native_tuple=native_tuple, keep_sql_escapes=spark_keep_sql_escapes,
+                    for collect in (_spark_select_generators, _spark_from_generators):
+                        select_generators.extend(
+                            (task, select, slot, call, proof) for select, slot, call, proof in collect(
+                                node, sql, prove_shape=complete and not udf_sql and not unresolved_function_ddl,
+                                native_tuple=native_tuple, keep_sql_escapes=spark_keep_sql_escapes,
+                            )
                         )
-                    )
                 if spark and not unresolved_function_ddl and not any(
                     name in macros or name in function_bindings for name in ("to_json", "named_struct")
                 ):
