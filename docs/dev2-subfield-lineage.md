@@ -42,7 +42,7 @@ $result.pruning.entries | Select-Object path, status, reason
 .\.venv\Scripts\python.exe -m app.subfield_batch .\tasks.sql --dialect spark --port 8000 --output .\tasks-lineage.json
 ```
 
-可选 `--source-schemas .\source-schemas.json`：文件内容是 API 的 `source_schemas` 对象本身。导出须为 UTF-8、最多 8 MiB；只在 `-- ##### 任务 N/M | dagId: 123 #####` 构成完整有效的任务序列时切分。每个任务原样带上自己的 SET、JAR、宏和查询，顺序调用本机普通血缘接口。单个任务默认受 65,536 字符限制。加 `--allow-long-reads` 后，可将不超过 524,288 字符的长任务原样送入普通血缘接口；短任务仍发原请求。超出所选上限会标 `SQL_TOO_LONG`，不会按分号拆任务，也不会改用只返回剪枝结果的请求。
+可选 `--source-schemas .\source-schemas.json`：文件内容是 API 的 `source_schemas` 对象本身。导出须为 UTF-8、最多 8 MiB；只在真正的注释中发现连续完整的任务编号（从 1/M 到 M/M），且标记前没有可执行 SQL 时切分。支持带 `dagId` 的头，也支持 `-- ##### 任务 N/M #####` 或只附 SQL 文件名的编号头；文件名和编号不当作 `dag_id`。每个任务原样带上自己的 SET、JAR、宏和查询，顺序调用本机普通血缘接口。单个任务默认受 65,536 字符限制。加 `--allow-long-reads` 后，可将不超过 524,288 字符的长任务原样送入普通血缘接口；短任务仍发原请求。超出所选上限会标 `SQL_TOO_LONG`，不会按分号拆任务，也不会改用只返回剪枝结果的请求。
 
 每个任务报告保留任务号、可识别的 `dag_id` 和原文件起始位置。`analysis` 是服务原样回包；其中行号是任务内行号，**原文件行号 = `start_line` + 任务内行号 − 1**。受支持的转义与分析限制仍以各任务的 `coverage`、`analysis_status` 和未决项为准。退出码 2 表示至少一项未完整解析或请求失败；其他任务的已得结果仍保留。成功回包或切分数量不是识别准召。
 

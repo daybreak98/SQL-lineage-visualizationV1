@@ -8,28 +8,53 @@ import http.client
 import io
 import json
 from pathlib import Path
+import re
 
 from sqlglot import Dialect
 from sqlglot.errors import SqlglotError
 
 from app.api.subfield_controller import MAX_PRUNING_SQL_CHARS as MAX_LONG_READ_SQL_CHARS
 from app.middleware.local_delivery import MAX_SQL_CHARS, SQL_TIMEOUT_SECONDS
-from app.services.subfield_result_parser import _EXPORTED_TASK, _export_task_starts
+from app.services.subfield_result_parser import _EXPORTED_TASK, _LEXICAL
 
 
 MAX_EXPORT_BYTES = 8 * 1024 * 1024
 
 
-def _task_slices(sql: str, dialect: str):
-    parser = Dialect.get_or_raise(dialect)
+_ORDINAL_TASK = re.compile(
+    r"--[ \t]+#{5,}[ \t]+任务[ \t]+([1-9][0-9]{0,2})/([1-9][0-9]{0,2})"
+    r"(?:[ \t]*\|[ \t]*[^#|\r\n]+\.(?i:sql|hql))?[ \t]+#{5,}[ \t\r]*"
+)
+
+
+def _batch_headers(sql: str, dialect: str) -> list[tuple[int, str | None]]:
+    if "任务" not in sql:
+        return []
+    markers = []
+    for span in _LEXICAL.finditer(sql):
+        if span.lastgroup != "comment" or (span.start() and sql[span.start()-1] != "\n"):
+            continue
+        dag_header = _EXPORTED_TASK.fullmatch(span.group())
+        header = dag_header or _ORDINAL_TASK.fullmatch(span.group())
+        if header:
+            markers.append((span.start(), int(header[1]), int(header[2]), dag_header[3] if dag_header else None))
+    if not markers or any((number, total) != (ordinal, len(markers))
+                          for ordinal, (_, number, total, _) in enumerate(markers, 1)):
+        return []
+    ids = [dag.lstrip("0") for _, _, _, dag in markers if dag is not None]
+    if ids and (len(ids) != len(markers) or len(set(ids)) != len(ids)):
+        return []
     try:
-        # A leading newline distinguishes the helper's [0] fallback from a
-        # verified marker on the first line, without changing the submitted SQL.
-        starts = _export_task_starts("\n" + sql, parser)
+        if Dialect.get_or_raise(dialect).tokenize(sql[:markers[0][0]]):
+            return []
     except SqlglotError:
-        starts = [0]
-    headers = [] if starts == [0] else [start - 1 for start in starts]
-    bounds = [0, *headers[1:], len(sql)]
+        return []
+    return [(offset, dag) for offset, _, _, dag in markers]
+
+
+def _task_slices(sql: str, dialect: str):
+    headers = _batch_headers(sql, dialect)
+    bounds = [0, *(offset for offset, _ in headers[1:]), len(sql)]
     total, start_line = len(bounds) - 1, 1
     for number, (start, end) in enumerate(zip(bounds, bounds[1:]), 1):
         text = sql[start:end]
@@ -39,11 +64,10 @@ def _task_slices(sql: str, dialect: str):
             "sql_chars": len(text),
         }
         if headers:
-            mark = headers[number - 1]
-            line_end = sql.find("\n", mark, end)
-            header = _EXPORTED_TASK.fullmatch(sql[mark:end if line_end == -1 else line_end])
-            if header:
-                task.update(dag_id=header[3], header_line=start_line + sql.count("\n", start, mark))
+            mark, dag_id = headers[number - 1]
+            task["header_line"] = start_line + sql.count("\n", start, mark)
+            if dag_id is not None:
+                task["dag_id"] = dag_id
         yield task, text
         start_line += text.count("\n")
 
