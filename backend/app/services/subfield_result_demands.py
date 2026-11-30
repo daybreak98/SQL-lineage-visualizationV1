@@ -222,6 +222,36 @@ def _result_query(statement):
     return query
 
 
+@dataclass(frozen=True)
+class _OutputSlot:
+    name: str | None
+    projection: exp.Expression
+    position_only: bool = False
+
+
+def _output_slots(query):
+    for projection in query.selects:
+        proof = projection.meta.get("pruning_select_explode_rows")
+        generator = projection_explode(projection) if proof is not None else None
+        if generator is None:
+            yield _OutputSlot(None if projection.is_star else projection.alias_or_name, projection)
+            continue
+
+        # SQLGlot stores a generator as one projection; Spark exports
+        # one or more columns. Only a proved array has these default names.
+        positional = proof in {"fixed", "input"} and isinstance(generator, exp.Posexplode)
+        if isinstance(projection, exp.Aliases):
+            names = [alias.name for alias in projection.expressions]
+        elif projection.alias:
+            names = [projection.alias]
+        elif proof in {"fixed", "input"}:
+            names = ["pos", "col"] if positional else ["col"]
+        else:
+            names = [None]
+        for index, name in enumerate(names):
+            yield _OutputSlot(name, projection, positional and len(names) == 2 and index == 0)
+
+
 class _Walker:
     def __init__(self, source, column, schemas, exact_temp_names=()):
         self.target, self.column = _name(source), _name(column)
@@ -368,7 +398,7 @@ class _Walker:
     @staticmethod
     def names(scope):
         return ([_name(x) for x in scope.outer_columns] if scope.outer_columns else
-                [None if p.is_star else _name(p.alias_or_name) for p in scope.expression.selects])
+                [None if out.name is None else _name(out.name) for out in _output_slots(scope.expression)])
 
     def star_sources(self, scope, projection):
         qualifier = _name(projection.table) if isinstance(projection, exp.Column) else ""
@@ -395,7 +425,12 @@ class _Walker:
             if None in names:
                 results = [self.can_bind(r, name) for p in relation.expression.selects if p.is_star
                            for r in self.star_sources(relation, p)]
-                return True if True in results else None if None in results else False
+                if True in results:
+                    return True
+                if None in results or any(
+                    out.name is None and not out.projection.is_star for out in _output_slots(relation.expression)
+                ):
+                    return None
             return False
         finally:
             self.binding.remove(key)
@@ -429,13 +464,13 @@ class _Walker:
         for branch in branches:
             if not isinstance(branch.expression, exp.Select):
                 return False
-            projections = branch.expression.selects
-            if any(p.is_star for p in projections):
+            outputs = list(_output_slots(branch.expression))
+            if any(out.name is None for out in outputs):
                 return False
             if isinstance(slot, str):
-                matches = [p for name, p in zip(self.names(branch), projections) if name == slot]
-            elif isinstance(slot, int) and 0 <= slot < len(projections):
-                matches = [projections[slot]]
+                matches = [out.projection for name, out in zip(self.names(branch), outputs) if name == slot]
+            elif isinstance(slot, int) and 0 <= slot < len(outputs):
+                matches = [outputs[slot].projection]
             else:
                 return False
             if len(matches) != 1 or not self._is_plain_text_value(matches[0]):
@@ -499,12 +534,25 @@ class _Walker:
             return
         if not isinstance(query, exp.Select):
             return
-        projections = query.selects
-        if isinstance(slot, int) and (not 0 <= slot < len(projections) or any(p.is_star for p in projections[:slot + 1])):
+        outputs = list(_output_slots(query))
+        renamed_generator = scope.outer_columns and any(
+            "pruning_select_explode_rows" in out.projection.meta for out in outputs
+        )
+        unbound_rename = renamed_generator and (
+            len(outputs) != len(scope.outer_columns) or any(out.name is None for out in outputs)
+        )
+        unbound_ordinal = isinstance(slot, int) and (
+            not 0 <= slot < len(outputs) or any(out.name is None for out in outputs[:slot + 1])
+        )
+        if slot is not None and (unbound_rename or unbound_ordinal):
             self.select(scope, None, path, "gap", evidence, "unbound_output_slot")
             return
         explicit = {n for n, name in enumerate(self.names(scope)) if slot is not None and slot == name}
-        for n, p in enumerate(projections):
+        for n, out in enumerate(outputs):
+            if out.position_only:
+                # Position depends on row generation, not element contents.
+                continue
+            p = out.projection
             if p.is_star:
                 if isinstance(slot, int):
                     continue
@@ -524,6 +572,8 @@ class _Walker:
                                   evidence or p, reason)
             elif slot is None or slot == n or n in explicit:
                 self.value(p, scope, path, mode, evidence, reason)
+            elif isinstance(slot, str) and out.name is None:
+                self.value(p, scope, path, "opaque", evidence, reason)
 
     def qualified_col(self, node, scope, path, mode, evidence, reason):
         name, qualifier = _name(node.name), _name(node.table)
@@ -645,7 +695,11 @@ class _Walker:
         sources = self.sources(scope)
         alias_collision = False
         if alias_first and not qualifier:
-            aliases = [p for p in scope.expression.selects if isinstance(p, exp.Alias) and _name(p.alias) == name]
+            aliases = [out for out in _output_slots(scope.expression)
+                       if out.name is not None and _name(out.name) == name and (
+                           isinstance(out.projection, exp.Alias)
+                           or "pruning_select_explode_rows" in out.projection.meta
+                       )]
             if aliases:
                 # GROUP BY resolves an existing input before a SELECT alias.
                 # HAVING behavior varies by engine: preserve both feasible
@@ -655,9 +709,12 @@ class _Walker:
                 input_possible = any(binding is not False for binding in bindings)
                 group_input_proven = reason == "group_control" and True in bindings
                 if not group_input_proven:
-                    for p in aliases:
-                        self.value(p.this, scope, path, "gap" if input_possible else mode,
-                                   evidence or node, reason)
+                    for out in aliases:
+                        if not out.position_only:
+                            p = out.projection
+                            value = p.this if isinstance(p, exp.Alias) else p
+                            self.value(value, scope, path, "gap" if input_possible else mode,
+                                       evidence or node, reason)
                 if not input_possible:
                     return
                 alias_collision = not group_input_proven
@@ -734,7 +791,7 @@ class _Walker:
         # Here the relation is an input to the sorting scope, so its
         # exported aliases (as seen by its consumer) are the visible names.
         return name in (relation.outer_columns or [
-            p.alias_or_name for p in relation.expression.selects if not p.is_star
+            out.name for out in _output_slots(relation.expression) if out.name is not None
         ])
 
     def _spark_order_all(self, scope, ref, mode, *, evidence=None):
@@ -744,8 +801,8 @@ class _Walker:
         reason = "order_control"
         # The sort lives inside this query. A column alias applied to the
         # whole subquery is visible to its caller, not to this ORDER BY.
-        outputs = [(i, p.alias_or_name) for i, p in enumerate(query.selects)
-                   if not p.is_star and _name(p.alias_or_name) == folded]
+        outputs = [(i, out.name) for i, out in enumerate(_output_slots(query))
+                   if out.name is not None and _name(out.name) == folded]
         exact_output = any(spelling == name for _, spelling in outputs)
         for index, _ in outputs:
             self.select(scope, index, mode=mode if exact_output and len(outputs) == 1 else "gap",
@@ -774,7 +831,10 @@ class _Walker:
                     evidence=evidence, reason=reason)
 
     def _expand_group_all(self, scope, mode, evidence=None):
-        for index, projection in enumerate(scope.expression.selects):
+        for index, out in enumerate(_output_slots(scope.expression)):
+            if out.position_only:
+                continue
+            projection = out.projection
             value = projection.this if isinstance(projection, exp.Alias) else projection
             if isinstance(value, exp.AggFunc):
                 continue
@@ -798,9 +858,9 @@ class _Walker:
             # reverse of ORDER BY's output-first resolution.
             return
 
-        aliases = [(i, p.alias) for i, p in enumerate(scope.expression.selects)
-                   if isinstance(p, exp.Alias) and _name(p.alias) == folded
-                   and p.find(exp.AggFunc) is None]
+        aliases = [(i, out.name) for i, out in enumerate(_output_slots(scope.expression))
+                   if isinstance(out.projection, exp.Alias) and _name(out.name) == folded
+                   and out.projection.find(exp.AggFunc) is None]
         if not inputs and len(aliases) == 1 and aliases[0][1] == name:
             # In either alias-binding or expansion, this non-aggregate
             # expression participates. Other projections may not.
