@@ -986,6 +986,19 @@ def _spark_from_generator_proof(table, sql, *, prove_shape, native_tuple, keep_s
                    values="tvf_array", has_position=positional, bindings=proof.bindings | bindings)
 
 
+def _spark_lateral_scalar_generators(node, sql, *, prove_shape, native_tuple, keep_sql_escapes):
+    if not prove_shape or any(w.args.get("udfs") for w in node.find_all(exp.With)):
+        return
+    for lateral in node.find_all(exp.Lateral):
+        call = lateral.this
+        if not isinstance(call, exp.Explode) or not isinstance(call.this, exp.Subquery):
+            continue
+        proof = _spark_from_generator_proof(lateral, sql, prove_shape=prove_shape,
+                                            native_tuple=native_tuple, keep_sql_escapes=keep_sql_escapes)
+        if proof is not None and proof.rows in {"scalar_value", "scalar_rows"}:
+            yield lateral, None, call, proof
+
+
 def _spark_from_generators(node, sql, *, prove_shape, native_tuple, keep_sql_escapes):
     if any(w.args.get("udfs") for w in node.find_all(exp.With)):
         prove_shape = native_tuple = False
@@ -1367,7 +1380,8 @@ def parse_result_statements(
                     fixed_explode_keys.extend((task, lateral, key)
                                               for lateral, key in _fixed_spark_explode_keys(node, sql))
                 if spark:
-                    for collect in (_spark_select_generators, _spark_from_generators):
+                    for collect in (_spark_select_generators, _spark_lateral_scalar_generators,
+                                    _spark_from_generators):
                         select_generators.extend(
                             (task, select, slot, call, proof) for select, slot, call, proof in collect(
                                 node, sql, prove_shape=complete and not udf_sql and not unresolved_function_ddl,
@@ -1448,12 +1462,16 @@ def parse_result_statements(
         for task, lateral, key in fixed_explode_keys:
             if not rebound_functions.get(task, set()).intersection(_EXPLODE_ROW_BUILTINS):
                 lateral.meta["pruning_fixed_explode_key"] = key
-    for task, select, slot, call, proof in select_generators:
-        if slot >= len(select.selects):
-            continue
-        projection = select.selects[slot]
-        trusted = (proof is not None and spark_generator_call(projection) is call
+    for task, owner, slot, call, proof in select_generators:
+        if slot is None:  # Native LATERAL scalar argument; retain the relation and its correlation.
+            carrier, actual = owner, owner.this
+        else:
+            if slot >= len(owner.selects):
+                continue
+            carrier = owner.selects[slot]
+            actual = spark_generator_call(carrier)
+        trusted = (proof is not None and actual is call
                    and (complete or proof.values == "tuple")
                    and not proof.bindings.intersection(rebound_functions.get(task, ())))
-        projection.meta[_SPARK_GENERATOR_META] = proof if trusted else _SparkGeneratorContract()
+        carrier.meta[_SPARK_GENERATOR_META] = proof if trusted else _SparkGeneratorContract()
     return results, complete

@@ -46,3 +46,13 @@ def test_existing_lateral_uses_still_localize_unknown_input(sql):
 def test_unverified_from_generator_uses_scalar_argument_without_guessing_binding():
     rows = _entries(f"SELECT count(*) FROM custom.{_FROM_SCALAR}")
     assert {p: r["status"] for p, r in rows.items()} == {"$.items": "UNKNOWN", "$.peer": "PRUNE"}
+
+
+@pytest.mark.parametrize(("array_source", "status"), [("events", "KEEP"), ("other_events", "PRUNE")])
+def test_lateral_generator_visits_its_scalar_query(array_source, status):
+    generator = _FROM_SCALAR.replace("db.events e", f"db.{array_source} e")
+    rows = _entries(f"SELECT count(*) FROM (SELECT 1) seed CROSS JOIN LATERAL {generator} "
+                    "UNION ALL SELECT count(*) FROM db.events")
+    assert {p: r["status"] for p, r in rows.items()} == {"$.items": status, "$.peer": "PRUNE"}
+    if status == "KEEP":
+        assert any(item["line"] == 1 and item["path"] == "$.items" for item in rows["$.items"]["evidence"])

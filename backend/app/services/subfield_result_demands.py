@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from sqlglot import exp
 from sqlglot.errors import OptimizeError, SqlglotError
 from sqlglot.jsonpath import parse as parse_path
-from sqlglot.optimizer.scope import Scope, build_scope
+from sqlglot.optimizer import scope as sqlglot_scope
+from sqlglot.optimizer.scope import Scope, ScopeType, build_scope
 
 from app.services.subfield_result_parser import spark_generator_array, spark_generator_call, spark_generator_contract
 from app.services.subfield_template_relations import DYNAMIC_NAMESPACE, possibly_names_source
@@ -252,6 +253,32 @@ def _output_slots(query):
                               index if known_slots else None)
 
 
+def _result_scopes(root):
+    scopes = list(root.traverse())
+    # Use the same branch traversal as upstream, without depending on a
+    # private import at startup. If unavailable, evaluation records a gap
+    # for the missing scalar scope instead of certifying a negative.
+    traverse_branch = getattr(sqlglot_scope, "_traverse_scope", None)
+    if not callable(traverse_branch):
+        return scopes
+    registered = {id(scope.expression) for scope in scopes}
+    for scope in scopes:
+        if not isinstance(scope.expression, exp.UDTF):
+            continue
+        # SQLGlot descends into a direct LATERAL subquery, but stops at a
+        # generator expression. A scalar query inside its arguments still
+        # belongs to this scope, with its existing CTEs and correlation rules.
+        for node in scope.expression.walk(prune=lambda item: isinstance(item, exp.Query)):
+            if not isinstance(node, exp.Query) or id(node.unnest()) in registered:
+                continue
+            nested = list(traverse_branch(scope.branch(node, scope_type=ScopeType.SUBQUERY)))
+            if nested:
+                scope.subquery_scopes.append(nested[-1])
+                scopes.extend(nested)
+                registered.update(id(child.expression) for child in nested)
+    return scopes
+
+
 class _Walker:
     def __init__(self, source, column, schemas, exact_temp_names=()):
         self.target, self.column = _name(source), _name(column)
@@ -330,10 +357,11 @@ class _Walker:
     def register(self, query):
         try:
             root = build_scope(query)
+            scopes = _result_scopes(root) if root is not None else ()
         except OptimizeError:
             return None
         if root:
-            for scope in root.traverse():
+            for scope in scopes:
                 self.scopes[id(scope.expression)] = scope
                 try:
                     selected = scope.selected_sources
@@ -899,6 +927,15 @@ class _Walker:
             self.select(scope, aliases[0][0], mode=mode, evidence=evidence, reason="group_control")
         self._expand_group_all(scope, "gap" if inputs or aliases else mode, evidence)
 
+    def _scalar_generator_rows(self, generator, scope, mode, reason, rows):
+        arg = spark_generator_array(generator)
+        if rows == "scalar_value":
+            self.value(arg, scope, (), mode, generator, reason)
+        elif (query_scope := self.scopes.get(id(arg.unnest()))) is not None:
+            self.rows(query_scope, mode)
+        else:
+            self.note((), generator, reason, True)
+
     def rows(self, scope, mode="read"):
         capture = self.captured_at.get(id(scope))
         if capture is not None and capture != self.view_clock:
@@ -921,7 +958,10 @@ class _Walker:
             self.note((), query, "ambiguous_relation_scope", True)
             return
         if isinstance(query, exp.Lateral):
-            if not self.native_json_tuple(query.this) and not self._fixed_explode_row_control(scope, mode):
+            contract = spark_generator_contract(query)
+            if contract is not None and contract.rows in {"scalar_value", "scalar_rows"}:
+                self._scalar_generator_rows(query.this, scope, mode, "lateral_row_control", contract.rows)
+            elif not self.native_json_tuple(query.this) and not self._fixed_explode_row_control(scope, mode):
                 self.value(query.this, scope, (), "opaque", None, "lateral_row_control")
             return
         if isinstance(query, exp.UDTF):
@@ -948,17 +988,11 @@ class _Walker:
                     continue
                 reason = ("table_generator_row_control" if projection.meta.get("pruning_from_generator")
                           else "projection_generator_row_control")
-                if contract.rows in {"input", "scalar_value", "scalar_rows"}:
+                if contract.rows == "input":
                     generator = spark_generator_call(projection)
-                    arg = spark_generator_array(generator)
-                    if contract.rows == "input":
-                        self.value(arg.this, scope, (), mode, generator, reason)
-                    elif contract.rows == "scalar_value":
-                        self.value(arg, scope, (), mode, generator, reason)
-                    elif (query_scope := self.scopes.get(id(arg.this))) is not None:
-                        self.rows(query_scope, mode)
-                    else:
-                        self.note((), generator, reason, True)
+                    self.value(spark_generator_array(generator).this, scope, (), mode, generator, reason)
+                elif contract.rows in {"scalar_value", "scalar_rows"}:
+                    self._scalar_generator_rows(spark_generator_call(projection), scope, mode, reason, contract.rows)
                 else:
                     self.value(projection, scope, (), "opaque", projection, reason)
         if query.args.get("distinct") or isinstance(query, (exp.Except, exp.Intersect)):
@@ -1202,10 +1236,12 @@ class _Walker:
                     self.value(child, scope, (), "gap", evidence or node, "json_conversion", alias_first)
         elif isinstance(node, exp.Exists) and id(node.this) in self.scopes:
             self.rows(self.scopes[id(node.this)], mode)
-        elif isinstance(node, (exp.Query, exp.Subquery)):
-            query = node.this if isinstance(node, exp.Subquery) else node
-            if id(query) in self.scopes:
-                self.select(self.scopes[id(query)], None, path, mode, evidence, reason)
+        elif isinstance(node, exp.Query):
+            query_scope = self.scopes.get(id(node.unnest()))
+            if query_scope is not None:
+                self.select(query_scope, None, path, mode, evidence, reason)
+            elif isinstance(scope.expression, exp.UDTF):
+                self.note((), node, "unbound_generator_argument_query", True)
         elif isinstance(node, exp.If) and not path:
             self.value(node.this, scope, (), mode, evidence, reason, alias_first, infer_guards=True)
             self.value(node.args.get("true"), scope, (), mode, evidence, reason, alias_first,
