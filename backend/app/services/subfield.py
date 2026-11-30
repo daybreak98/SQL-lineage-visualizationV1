@@ -449,6 +449,8 @@ class Analysis:
         self.sql = sql
         self.dialect = dialect
         self.uses = []
+        self.macro_argument_reads = {}
+        self.macro_read_scopes = set()
         self.union_output_reads = []
         self.mappings = []
         self.generators = []
@@ -680,6 +682,110 @@ class Analysis:
         self.uses.append({**origin.as_dict(), "role": role, "clause": clause, "kind": kind,
                           **self.located_evidence(node), **extra})
 
+    def consumed_macro_formals(self, macro, ancestors=()):
+        """Prove consumption for a closed predicate, not for an opaque function."""
+        if macro.name in ancestors:
+            return set()
+
+        def need(node):
+            kind = type(node)
+            if kind is exp.Column and not node.table:
+                return {node.name.lower()}
+            if kind is exp.Paren:
+                return need(node.this)
+            if kind is exp.If and "if" not in self.seen_macros:
+                yes, no = node.args.get("true"), node.args.get("false")
+                if type(node.this) is exp.Boolean:
+                    return need(yes if node.this.this else no)
+                if type(node.this) is exp.Null:
+                    return need(no)
+                if type(yes) in (exp.Literal, exp.Boolean, exp.Null) and yes == no:
+                    return set()
+                return need(node.this) | (need(yes) & need(no))
+            if kind in (exp.And, exp.Or):
+                if any(type(arg) is exp.Boolean and arg.this == (kind is exp.Or)
+                       for arg in (node.this, node.expression)):
+                    return set()
+                return need(node.this) & need(node.expression)
+            if kind is exp.Is and type(node.expression) is exp.Null:
+                return need(node.this)
+            if kind in (exp.EQ, exp.NEQ) and all(type(arg) is not exp.Null for arg in (node.this, node.expression)):
+                return need(node.this) | need(node.expression)
+            builtin = {exp.Coalesce: "coalesce", exp.ArraySize: "size", exp.RegexpSplit: "split"}.get(kind)
+            if (builtin and builtin not in self.seen_macros and self.is_unqualified_builtin(node, builtin)
+                    and (kind is not exp.RegexpSplit
+                         or type(node.expression) is exp.Literal and node.expression.is_string)):
+                return need(node.this)
+            if kind is exp.Anonymous and not isinstance(node.parent, exp.Dot):
+                called = self.macros.get(node.name.lower())
+                if called is not None and not called.path_parameter and len(called.parameters) == len(node.expressions):
+                    needed = self.consumed_macro_formals(called, (*ancestors, macro.name))
+                    return set().union(*(need(arg) for name, arg in zip(called.parameters, node.expressions)
+                                         if name in needed))
+            return set()
+
+        return need(macro.body) & set(macro.parameters)
+
+    def queue_macro_argument_reads(self, macro, args, values, call, scope, role, clause):
+        # A read in a pruned branch must not become evidence just because SQLGlot
+        # visited that branch. Keep this new evidence to live projection paths.
+        if scope not in self.macro_read_scopes or clause != "SELECT":
+            return frozenset()
+        where = scope.expression.args.get("where")
+        if where is not None and (type(where.this) is exp.Null
+                                  or type(where.this) is exp.Boolean and not where.this.this):
+            return frozenset()
+        child = call
+        while child.parent is not None and child is not scope.expression:
+            parent = child.parent
+            if type(parent) is exp.Case:
+                return frozenset()
+            if type(parent) is exp.If and child is not parent.this:
+                if (type(parent.this) not in (exp.Boolean, exp.Null)
+                        or child is not parent.args.get("true" if parent.this.this else "false")):
+                    return frozenset()
+            if type(parent) is exp.Coalesce and child is not parent.this:
+                return frozenset()
+            if type(parent) in (exp.And, exp.Or):
+                return frozenset()
+            child = parent
+        pending = set()
+        consumed = self.consumed_macro_formals(macro)
+        for slot, (formal, arg) in enumerate(zip(macro.parameters, args, strict=True), 1):
+            if formal not in consumed or formal not in values:
+                continue
+            value = values[formal]
+            if (type(arg) not in (exp.JSONExtractScalar, exp.JSONExtract) or type(arg.this) is not exp.Column
+                    or value.kind != "EXTRACT" or value.exact is None
+                    or value.source_binding_status != "SQL_NAMED_RELATION_COLUMN"
+                    or value.exact.tokens != path_tokens(arg.expression)):
+                continue
+            origin = value.exact.as_dict()
+            path = origin["path"]
+            if not re.fullmatch(r"\$(?:\.[A-Za-z_][A-Za-z_0-9]*|\[[0-9]{1,9}\])+", path):
+                continue
+            evidence = self.evidence(arg)
+            position = evidence["position"]
+            closer = self.call_closer(position["end"]) if position is not None else None
+            if closer is None:
+                continue
+            literal = re.search(r",\s*('" + re.escape(path) + r"')\s*\Z",
+                                self.sql[position["end"]:closer.start])
+            if literal is None:
+                continue
+            start = position["end"] + literal.start(1)
+            end = position["end"] + literal.end(1)
+            key = (self.statement, position["start"], value.exact)
+            if key not in self.macro_argument_reads:
+                self.macro_argument_reads[key] = (-1 - len(self.macro_argument_reads), {
+                    **origin, "role": role, "clause": clause, "kind": "EXTRACT", **evidence,
+                    "json_path_position": {"start": start, "end": end, "line": self.sql.count("\n", 0, end) + 1,
+                                           "column_end": end - 1 - self.sql.rfind("\n", 0, end)},
+                    "macro_argument": {"name": macro.name, "parameter_slot": slot, "call": self.evidence(call)},
+                })
+            pending.add(self.macro_argument_reads[key][0])
+        return frozenset(pending)
+
     def expand_macro(self, call, scope, outputs, role, clause, record):
         macro = self.macros[call.name.lower()]
         if macro.name in self.expanding_macros:
@@ -716,6 +822,10 @@ class Analysis:
             self.expanding_macros.remove(macro.name)
             self.macro_context, self.macro_path_argument = previous_context, previous_path
             self.macro_path_statement = previous_path_statement
+        if self.dialect == "hive" and record and previous_context is None:
+            pending = self.queue_macro_argument_reads(macro, args, values, call, scope, role, clause)
+            if pending:
+                result = replace(result, slots=result.slots | pending)
         return combine((result,), "UNKNOWN") if len(self.unknowns) > prev else result
 
     @staticmethod
@@ -2473,6 +2583,8 @@ class Analysis:
                 use["active"] = True if i in self.active else (
                     None if None in gaps or use["statement"] in gaps else False
                 )
+        # Negative slot IDs cannot collide with the existing tuple request IDs.
+        self.uses.extend(row for slot, row in self.macro_argument_reads.values() if slot in self.active)
         if parsed and not statements:
             analysis_status = "NO_ANALYZABLE_SQL"
         elif (not parsed or self.unknowns or self.has_unverified_root_projection
@@ -2601,6 +2713,17 @@ class Analysis:
     def query(self, query, target, *, check_projection=False):
         self.collect_join_sites = check_projection and self.dialect == "spark"
         scopes = traverse_scope(query)
+        self.macro_read_scopes = set()
+        if self.dialect == "hive" and self.macros and scopes:
+            pending = [scopes[-1]]
+            while pending:
+                scope = pending.pop()
+                if scope in self.macro_read_scopes:
+                    continue
+                self.macro_read_scopes.add(scope)
+                pending.extend(scope.subquery_scopes)
+                pending.extend(scope.set_operation_scopes)
+                pending.extend(source for _, source in scope.selected_sources.values() if isinstance(source, Scope))
         outputs = {}
         self.open_scopes = set()
         self.unresolved_star_outputs = {}
