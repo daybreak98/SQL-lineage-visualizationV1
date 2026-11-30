@@ -62,6 +62,8 @@ $result.pruning.entries | Select-Object path, status, reason
 - 如果调用流程要求**未核对完整目录就不给任何可剪结论**，在请求加 `"require_complete_key_inventory": true`。缺目录时，原本可剪的点名键也返回 `UNKNOWN`；已证必保的键不受影响。
 - `inventory_complete` 只表示提交并核对了完整清单，不能因为传了几个待查键就显示为真。
 
+运行亚字段接口使用锁定的 SQLGlot 30.31.0。接口若返回 UNSUPPORTED_SQLGLOT_VERSION，请在后端实际使用的环境重新安装 backend/requirements.txt；此时不会把不兼容解析结果当成有效结论。
+
 ## 2. 实际任务要给哪些材料
 
 - **SQL 和方言**：传原样完整任务，保留前置临时视图、宏和执行设置，并按实际环境选 `spark` 或 `hive`。

@@ -3,6 +3,7 @@
 import logging
 from typing import Annotated, Literal
 
+import sqlglot
 from fastapi import APIRouter, HTTPException, Request
 from sqlglot import Dialect
 from sqlglot.tokens import TokenType
@@ -14,6 +15,7 @@ from app.api.composition_controller import CompositionRequest, compose_lineage
 
 router = APIRouter(route_class=FactCacheRoute)
 MAX_PRUNING_SQL_CHARS = 512 * 1024
+SUPPORTED_SQLGLOT_VERSION = "30.31.0"
 
 
 class SourceSchema(BaseModel):
@@ -147,6 +149,12 @@ def _pruning_result(request: SubfieldRequest, schemas: dict, uses: list) -> dict
 
 @router.post("/sql/subfield-lineage")
 def analyze_subfield_lineage(request: SubfieldRequest | CompositionRequest, http_request: Request = None) -> dict:
+    if sqlglot.__version__ != SUPPORTED_SQLGLOT_VERSION:
+        raise HTTPException(status_code=503, detail={
+            "code": "UNSUPPORTED_SQLGLOT_VERSION",
+            "expected": SUPPORTED_SQLGLOT_VERSION,
+            "actual": sqlglot.__version__,
+        })
     if isinstance(request, CompositionRequest):
         return compose_lineage(request)
 
