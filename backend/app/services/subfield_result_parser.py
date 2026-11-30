@@ -144,6 +144,9 @@ _SET = re.compile(r"SET\s+([\w.-]+)\s*=\s*[^;]+", re.I)
 _SPARK_STRING_ESCAPE_MODE = re.compile(
     r"(?i:SET)\s+spark\.sql\.parser\.escapedStringLiterals\s*=\s*((?i:true|false))"
 )
+_SPARK_TEMP_VIEW_STORAGE = re.compile(
+    r"(?i:SET)\s+spark\.sql\.legacy\.storeAnalyzedPlanForView\s*=\s*((?i:true|false))"
+)
 _SET_LOCATION = re.compile(r"SET\s+([A-Za-z0-9_.-]{1,128})\s*=\s*(?=[^\s;])", re.I | re.ASCII)
 _MAX_SET_LOCATIONS = 3
 # These configure resources, execution strategy, or admission of an existing
@@ -1031,6 +1034,7 @@ def parse_result_statements(
     resource_prelude_open = True
     spark_layout_configured = False
     spark_keep_sql_escapes = None
+    spark_store_temp_plan = None
     for index, (task, start, end) in enumerate(slices):
         if task != current_task:
             macros = dict(supplied_macros)
@@ -1040,6 +1044,7 @@ def parse_result_statements(
             resource_prelude_open = True
             spark_layout_configured = False
             spark_keep_sql_escapes = None
+            spark_store_temp_plan = None
         statement = normalized[start:end].rstrip()
         unsupported_statement = False
         if fm_sink is not None and fm_sink.literal is None and end <= fm_sink.offset:
@@ -1083,6 +1088,13 @@ def parse_result_statements(
             if hive_like and _FUNCTION_DDL.match(statement):
                 unresolved_function_ddl = True
             setting = _SET.fullmatch(statement) if hive_like else None
+            if spark and statements_unconditional and setting:
+                storage = _SPARK_TEMP_VIEW_STORAGE.fullmatch(sql[start:end].rstrip())
+                if storage:
+                    # A literal setting controls how later SQL temporary
+                    # views are stored, not how prior views were registered.
+                    spark_store_temp_plan = storage[1].lower() == "true"
+                    continue
             if spark and setting and _spark_standard_layout_setting(setting):
                 spark_layout_configured = True
                 continue
@@ -1149,6 +1161,9 @@ def parse_result_statements(
                 if spark_layout_configured and _observes_execution_layout(node):
                     complete = False
                 node.meta["pruning_export_task"] = task
+                if (spark and isinstance(node, exp.Create) and node.kind == "VIEW"
+                        and spark_store_temp_plan is not None):
+                    node.meta["pruning_spark_store_temp_plan"] = spark_store_temp_plan
                 if fm_sink is not None and start <= fm_sink.offset < end:
                     table = _insert_table(node)
                     # Verify that the marker occupies the actual sink binding.
@@ -1170,6 +1185,7 @@ def parse_result_statements(
             complete = False
             unsupported_statement = True
         if spark and unsupported_statement:
+            spark_store_temp_plan = None
             # An explicit mode identifies the JSON key here, but it also
             # changes other string semantics. Do not make this SET operational
             # or use it to reopen script-wide negative evidence.

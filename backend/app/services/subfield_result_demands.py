@@ -28,6 +28,7 @@ _ROOT_NULL_TEST = "root_null_test"
 JSON_TUPLE_ESCAPE_GAP = "spark_json_tuple_key_escape"
 SPARK_QUOTED_VALUE_GAP = "spark_double_quoted_value"
 CONDITIONAL_VIEW_GAP = "conditional_view_definition"
+TEMP_VIEW_REBIND_GAP = "spark_temp_view_rebinding"
 
 
 def _possible_spark_column(node):
@@ -221,7 +222,7 @@ def _result_query(statement):
 
 
 class _Walker:
-    def __init__(self, source, column, schemas):
+    def __init__(self, source, column, schemas, exact_temp_names=()):
         self.target, self.column = _name(source), _name(column)
         self.schemas, self.schema_spellings = {}, {}
         for table, spec in (schemas or {}).items():
@@ -237,7 +238,12 @@ class _Walker:
         self.ambiguous_target = False
         self.reads, self.gaps = [], []
         self.scopes, self.definitions, self.links = {}, {}, {}
+        self.spark_local_views = {}
+        self.exact_temp_names = exact_temp_names
         self.conditional_views, self.conditional_links = {}, {}
+        self.view_clock = None
+        self.view_versions, self.view_names, self.view_refs, self.captured_at = {}, {}, {}, {}
+        self.task = 0
         self.rows_seen, self.values_seen, self.slots_seen, self.binding = set(), set(), set(), set()
         self.found = False
         self.selected, self.uncertain_scopes = {}, set()
@@ -255,6 +261,24 @@ class _Walker:
             yield
         finally:
             self._active_opaque_input = previous
+
+    @contextmanager
+    def _at_view_time(self, position):
+        previous, self.view_clock = self.view_clock, position
+        try:
+            yield
+        finally:
+            self.view_clock = previous
+
+    def _temp_name(self, table):
+        folded = _table(table)
+        return table.name if (self.task, folded) in self.exact_temp_names else folded
+
+    def _view_version(self, relation):
+        if self.view_clock is None:
+            return None
+        versions = self.view_versions.get(self.view_refs.get(id(relation)), ())
+        return next((r for r in reversed(versions) if r[0] < self.view_clock), None)
 
     def note(self, path, node, reason, gap=False, *, root_null_test=False):
         direct_hive_lookup = bool(path and path == _hive_lookup_selectors(node))
@@ -291,8 +315,14 @@ class _Walker:
                 for _, source in selected.values():
                     if not isinstance(source, exp.Table):
                         continue
-                    if (definition := self.definitions.get(_table(source))) is not None:
+                    name = _table(source)
+                    local = (self.spark_local_views.get(self._temp_name(source))
+                             if len(source.parts) == 1 and DYNAMIC_NAMESPACE not in source.meta else None)
+                    definition = local or self.definitions.get(name)
+                    if definition is not None:
                         self.links[id(source)] = definition
+                        if name := self.view_names.get(id(definition)):
+                            self.view_refs[id(source)] = name
                     elif self.conditional_views:
                         parts = _table_parts(source)
                         for view, declaration in self.conditional_views.items():
@@ -316,7 +346,11 @@ class _Walker:
             return {}
         relations = dict(scope.lateral_sources)
         relations.update({k: s for k, (_, s) in self.selected[id(scope)].items()})
-        return {_name(k): self.links.get(id(s), s) for k, s in relations.items()}
+        return {_name(alias): self._linked_source(source) for alias, source in relations.items()}
+
+    def _linked_source(self, source):
+        version = self._view_version(source)
+        return version[1] if version is not None else self.links.get(id(source), source)
 
     def target_match(self, table):
         if (parts := table.meta.get(DYNAMIC_NAMESPACE)) is not None:
@@ -340,12 +374,16 @@ class _Walker:
         return [s for k, s in self.sources(scope).items() if not qualifier or k == qualifier]
 
     def can_bind(self, relation, name):
+        capture = self.captured_at.get(id(relation))
+        if capture is not None and capture != self.view_clock:
+            with self._at_view_time(capture):
+                return self.can_bind(relation, name)
         if isinstance(relation, exp.Table):
             columns, complete = self.schemas.get(_table(relation), (set(), False))
             if name in columns or (self.target_match(relation) and name == self.column):
                 return True
             return False if complete else None
-        key = id(relation), name
+        key = id(relation), name, self.view_clock
         if key in self.binding:
             return None
         self.binding.add(key)
@@ -404,9 +442,13 @@ class _Walker:
         return True
 
     def select(self, scope, slot=None, path=(), mode="read", evidence=None, reason="final_projection"):
+        capture = self.captured_at.get(id(scope))
+        if capture is not None and capture != self.view_clock:
+            with self._at_view_time(capture):
+                return self.select(scope, slot, path, mode, evidence, reason)
         if mode == _ROOT_NULL_TEST and (slot is None or path or not isinstance(scope.expression, exp.Select)):
             mode = "read"
-        key = id(scope), slot, path, mode, reason, _hive_lookup_selectors(evidence)
+        key = id(scope), slot, path, mode, reason, _hive_lookup_selectors(evidence), self.view_clock
         if key in self.slots_seen:
             return
         self.slots_seen.add(key)
@@ -538,7 +580,7 @@ class _Walker:
             while stack:
                 relation = stack.pop()
                 if relation is scope.expression:
-                    return [self.links.get(id(source), source) for node, source
+                    return [self._linked_source(source) for node, source
                             in self.selected[id(owner)].values() if id(node) in seen], True
                 seen.add(id(relation))
                 children = []
@@ -765,6 +807,10 @@ class _Walker:
         self._expand_group_all(scope, "gap" if inputs or aliases else mode, evidence)
 
     def rows(self, scope, mode="read"):
+        capture = self.captured_at.get(id(scope))
+        if capture is not None and capture != self.view_clock:
+            with self._at_view_time(capture):
+                return self.rows(scope, mode)
         if self._active_opaque_input is not None:
             # Filters, joins, and deduplication can determine which rows
             # supply the input without passing their own values into it.
@@ -773,7 +819,7 @@ class _Walker:
         # A downstream null test does not weaken independent row controls.
         if mode == _ROOT_NULL_TEST:
             mode = "read"
-        key = id(scope), mode
+        key = id(scope), mode, self.view_clock
         if key in self.rows_seen:
             return
         self.rows_seen.add(key)
@@ -989,7 +1035,7 @@ class _Walker:
             # Only a forwarded column keeps raw SQL nullness. A cast, JSON
             # extraction, or other expression can depend on its actual value.
             mode = "read"
-        key = (id(node), id(scope), path, mode, reason, alias_first, guards, infer_guards,
+        key = (id(node), id(scope), path, mode, reason, alias_first, guards, infer_guards, self.view_clock,
                _hive_lookup_selectors(evidence))
         if key in self.values_seen:
             return
@@ -1100,10 +1146,73 @@ class _Walker:
                     self.value(child, scope, (), mode, evidence, reason, alias_first)
 
 
+def _is_local_spark_view(statement, table):
+    if (statement.kind != "VIEW" or not isinstance(table, exp.Table)
+            or len(table.parts) != 1 or DYNAMIC_NAMESPACE in table.meta):
+        return False
+    properties = (statement.args.get("properties") or exp.Properties()).expressions
+    return (any(isinstance(p, exp.TemporaryProperty) for p in properties)
+            and not any(isinstance(p, exp.GlobalProperty) for p in properties))
+
+
+def _spark_view_rebinding(statements):
+    spellings = {}
+    repeated = False
+    for statement in statements:
+        if not isinstance(statement, exp.Create):
+            continue
+        table = statement.this
+        if isinstance(table, exp.Schema):
+            table = table.this
+        if _is_local_spark_view(statement, table):
+            identity = statement.meta.get("pruning_export_task", 0), _table(table)
+            repeated = repeated or identity in spellings
+            spellings.setdefault(identity, set()).add(table.name)
+    # Only a real case-only collision needs another identity policy.
+    return repeated, {name for name, names in spellings.items() if len(names) > 1}
+
+
 def collect_result_demands(statements, source, column, source_schemas=None,
-                           selected_slots=None, macros=None, *, script_complete=False):
+                           selected_slots=None, macros=None, *, script_complete=False, spark=False):
     """Return path-specific definite reads and bounded gaps for a source carrier."""
-    walk = _Walker(source, column, source_schemas)
+    def walk(default, exact_names=()):
+        return _collect_result_demands(statements, source, column, source_schemas,
+                                       selected_slots, script_complete, spark, default, exact_names)
+
+    repeated, collisions = _spark_view_rebinding(statements) if spark else (False, ())
+    if not repeated:
+        return walk(None)
+    policies = [(), collisions] if collisions else [()]
+    results = [walk(default, exact) for exact in policies for default in (False, True)]
+    # With no exact SET, the initial session could store SQL or analyzed
+    # plans. Compare both executions rather than marking an entire carrier.
+    def key(read):
+        return read["path"], read.get("root_null_test", False)
+
+    common = set.intersection(*({key(r) for r in result["reads"]} for result in results))
+    reads, gaps = [], []
+    for result in results:
+        for row in result["reads"]:
+            if key(row) in common or row.get("root_null_test"):
+                if row not in reads:
+                    reads.append(row)
+            else:
+                gap = dict(row, reason=TEMP_VIEW_REBIND_GAP)
+                if gap not in gaps:
+                    gaps.append(gap)
+        for row in result["gaps"]:
+            if row not in gaps:
+                gaps.append(row)
+    opaque = {p: loc for p, loc in results[0]["opaque_inputs"].items()
+              if all(result["opaque_inputs"].get(p) == loc for result in results[1:])}
+    return {"reads": reads, "gaps": gaps, "complete": all(result["complete"] for result in results),
+            "opaque_inputs": opaque}
+
+
+def _collect_result_demands(statements, source, column, source_schemas, selected_slots,
+                            script_complete, spark, default_temp_plan, exact_temp_names):
+    walk = _Walker(source, column, source_schemas, exact_temp_names)
+    view_times = {}
     roots = []
     bare = None
     bare_error = None
@@ -1116,12 +1225,14 @@ def collect_result_demands(statements, source, column, source_schemas=None,
         elif bare_error is not None:
             walk.note((), bare_error, "unsupported_output_statement", True)
 
-    for statement in statements:
+    for time, statement in enumerate(statements):
         task = statement.meta.get("pruning_export_task", 0)
+        walk.task = task
         if task != current_task:
             flush_bare()
             bare = bare_error = None
             walk.definitions.clear()
+            walk.spark_local_views.clear()
             walk.conditional_views.clear()
             known_existing_views.clear()
             current_task = task
@@ -1135,6 +1246,7 @@ def collect_result_demands(statements, source, column, source_schemas=None,
                     if (view and not temporary and isinstance(table, exp.Table)
                         and DYNAMIC_NAMESPACE not in table.meta) else None)
         conditional = view and statement.args.get("exists")
+        local_spark_view = spark and is_create and _is_local_spark_view(statement, table)
         if conditional and script_complete and identity and identity in known_existing_views:
             # The exact view already exists at this point in the task.
             continue
@@ -1142,6 +1254,16 @@ def collect_result_demands(statements, source, column, source_schemas=None,
         if query is None:
             continue
         root = walk.register(query)
+        if root is not None and default_temp_plan is not None:
+            view_times[id(root)] = time
+        if default_temp_plan is not None and local_spark_view and root is not None and not conditional:
+            # A persistent view with the same spelling does not replace a
+            # Spark local temporary view. Keep separate identities.
+            view_name = task, walk._temp_name(table)
+            walk.view_versions.setdefault(view_name, []).append((time, root))
+            walk.view_names[id(root)] = view_name
+            if statement.meta.get("pruning_spark_store_temp_plan", default_temp_plan):
+                walk.captured_at[id(root)] = time
         if root is not None and isinstance(sink, exp.Schema):
             root.outer_columns = [c.name for c in sink.expressions]
         if conditional:
@@ -1161,7 +1283,10 @@ def collect_result_demands(statements, source, column, source_schemas=None,
             continue
         if is_create:
             if isinstance(table, exp.Table):
-                walk.definitions[_table(table)] = root
+                if local_spark_view:
+                    walk.spark_local_views[walk._temp_name(table)] = root
+                else:
+                    walk.definitions[_table(table)] = root
                 if not temporary and not statement.args.get("exists"):
                     walk.conditional_views.pop(_table_parts(table), None)
             if identity:
@@ -1187,19 +1312,21 @@ def collect_result_demands(statements, source, column, source_schemas=None,
     walk.direct_result_scopes = {id(root) for root in roots}
     selections = [selected_slots] if isinstance(selected_slots, (str, int)) else selected_slots
     for root in roots:
-        if not selections:
-            walk.select(root)
-        else:
-            for slot in selections:
-                if isinstance(slot, str):
-                    slot = _name(slot)
-                    if walk.can_bind(root, slot) is False:
+        visit_time = None if default_temp_plan is None else view_times[id(root)]
+        with walk._at_view_time(visit_time):
+            if not selections:
+                walk.select(root)
+            else:
+                for slot in selections:
+                    if isinstance(slot, str):
+                        slot = _name(slot)
+                        if walk.can_bind(root, slot) is False:
+                            walk.select(root, mode="gap", reason="unbound_output_slot")
+                            continue
+                    if isinstance(slot, (str, int)):
+                        walk.select(root, slot)
+                    else:
                         walk.select(root, mode="gap", reason="unbound_output_slot")
-                        continue
-                if isinstance(slot, (str, int)):
-                    walk.select(root, slot)
-                else:
-                    walk.select(root, mode="gap", reason="unbound_output_slot")
     if not walk.found:
         walk.note((), None, "source_not_bound_in_result", True)
     return {"reads": walk.reads, "gaps": walk.gaps, "complete": walk.found,
