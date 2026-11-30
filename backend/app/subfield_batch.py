@@ -1,0 +1,139 @@
+"""Run ordinary subfield analysis for each task in an exported SQL file."""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+from pathlib import Path
+
+from sqlglot import Dialect
+from sqlglot.errors import SqlglotError
+
+from app.middleware.local_delivery import MAX_SQL_CHARS, SQL_TIMEOUT_SECONDS
+from app.services.subfield_result_parser import _EXPORTED_TASK, _export_task_starts
+
+
+MAX_EXPORT_BYTES = 8 * 1024 * 1024
+
+
+def _task_slices(sql: str, dialect: str):
+    parser = Dialect.get_or_raise(dialect)
+    try:
+        # A leading newline distinguishes the helper's [0] fallback from a
+        # verified marker on the first line, without changing the submitted SQL.
+        starts = _export_task_starts("\n" + sql, parser)
+    except SqlglotError:
+        starts = [0]
+    headers = [] if starts == [0] else [start - 1 for start in starts]
+    bounds = [0, *headers[1:], len(sql)]
+    total, start_line = len(bounds) - 1, 1
+    for number, (start, end) in enumerate(zip(bounds, bounds[1:]), 1):
+        text = sql[start:end]
+        task = {
+            "task": number, "total": total,
+            "start_line": start_line, "start_offset": start, "end_offset": end,
+            "sql_chars": len(text),
+        }
+        if headers:
+            mark = headers[number - 1]
+            line_end = sql.find("\n", mark, end)
+            header = _EXPORTED_TASK.fullmatch(sql[mark:end if line_end == -1 else line_end])
+            if header:
+                task.update(dag_id=header[3], header_line=start_line + sql.count("\n", start, mark))
+        yield task, text
+        start_line += text.count("\n")
+
+
+def analyze_export(sql: str, dialect: str, post, *, source_schemas: dict | None = None) -> dict:
+    """Submit original task slices; each analysis keeps the ordinary API's local coordinates."""
+    if len(sql) > MAX_EXPORT_BYTES or len(sql.encode("utf-8")) > MAX_EXPORT_BYTES:
+        raise ValueError("输入文件超过 8 MiB。请使用更小的任务导出文件。")
+    if not sql.strip():
+        raise ValueError("输入文件没有 SQL。")
+
+    tasks = []
+    for task, text in _task_slices(sql, dialect):
+        tasks.append(task)
+        if len(text) > MAX_SQL_CHARS:
+            task.update(status="SQL_TOO_LONG", reason=f"单个任务超过普通血缘接口的 {MAX_SQL_CHARS} 字符上限，未提交。")
+            continue
+        payload = {"sql": text, "dialect": dialect}
+        if source_schemas is not None:
+            payload["source_schemas"] = source_schemas
+        try:
+            status, body = post(payload)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            task.update(status="REQUEST_FAILED", reason=f"普通血缘接口请求失败：{error}")
+            continue
+        task["http_status"] = status
+        if status != 200:
+            task.update(status="HTTP_ERROR", response=body)
+            continue
+        if (not isinstance(body, dict) or not isinstance(body.get("coverage"), dict)
+                or not isinstance(body.get("uses"), list) or not isinstance(body.get("mappings"), list)):
+            task.update(status="NO_LINEAGE_RESPONSE", reason="接口没有返回普通血缘结果。", response=body)
+            continue
+        coverage = body["coverage"]
+        outcome = ("NOT_PARSED" if coverage.get("parsed") is not True else
+                   "PARTIAL" if coverage.get("partial") is True else "ANALYZED")
+        task.update(status=outcome, analysis=body)
+    return {"split": len(tasks) > 1, "dialect": dialect, "tasks": tasks}
+
+
+def _post_lineage(port: int, payload: dict):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=SQL_TIMEOUT_SECONDS + 5)
+    try:
+        connection.request("POST", "/api/sql/subfield-lineage",
+                           body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                           headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        raw = response.read()
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+        return response.status, body
+    finally:
+        connection.close()
+
+
+def _read_file(path: Path) -> str:
+    with path.open("rb") as file:
+        data = file.read(MAX_EXPORT_BYTES + 1)
+    if len(data) > MAX_EXPORT_BYTES:
+        raise ValueError(f"{path} 超过 8 MiB。")
+    return data.decode("utf-8-sig")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="按导出任务标记逐块调用本机普通亚字段血缘接口。")
+    parser.add_argument("sql_file", type=Path, help="UTF-8 SQL 导出文件")
+    parser.add_argument("--dialect", choices=["spark", "hive"], default="spark")
+    parser.add_argument("--port", type=int, default=8000, help="本机分析服务的 API 端口")
+    parser.add_argument("--source-schemas", type=Path, help="可选的 source_schemas JSON 文件")
+    parser.add_argument("--output", type=Path, help="另存 UTF-8 JSON；省略则打印 JSON")
+    args = parser.parse_args(argv)
+    if not 1 <= args.port <= 65535:
+        parser.error("端口必须在 1 到 65535 之间。")
+    try:
+        if args.output and args.output.resolve() in {
+            path.resolve() for path in (args.sql_file, args.source_schemas) if path
+        }:
+            raise ValueError("输出路径不能覆盖输入文件。")
+        schemas = json.loads(_read_file(args.source_schemas)) if args.source_schemas else None
+        if args.source_schemas and not isinstance(schemas, dict):
+            raise ValueError("源列清单须为以表名为键的 JSON 对象。")
+        report = analyze_export(_read_file(args.sql_file), args.dialect,
+                                lambda payload: _post_lineage(args.port, payload), source_schemas=schemas)
+        report["source_file"] = str(args.sql_file)
+        if args.output:
+            args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        else:
+            print(json.dumps(report, indent=2))
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    return 0 if all(task["status"] == "ANALYZED" for task in report["tasks"]) else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

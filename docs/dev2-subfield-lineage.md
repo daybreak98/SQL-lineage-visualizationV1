@@ -34,6 +34,18 @@ $result.pruning.entries | Select-Object path, status, reason
 
 逐条结果见 `pruning.entries`，包含 `status`、`reason`，有可定位证据时还包含 `evidence` 里的路径和原 SQL 行号。第三种结果 `UNKNOWN` 表示当前证据不足，**不要删**。如果某条路径有独立证据表明确实影响结果，即使其他部分还有未知，它仍可判为 `KEEP`。
 
+### 多项任务导出文件：按任务批量分析
+
+先启动本机分析服务，再在仓库的 `backend` 目录运行：
+
+```powershell
+.\.venv\Scripts\python.exe -m app.subfield_batch .\tasks.sql --dialect spark --port 8000 --output .\tasks-lineage.json
+```
+
+可选 `--source-schemas .\source-schemas.json`：文件内容是 API 的 `source_schemas` 对象本身。导出须为 UTF-8、最多 8 MiB；只在 `-- ##### 任务 N/M | dagId: 123 #####` 构成完整有效的任务序列时切分。每个任务原样带上自己的 SET、JAR、宏和查询，顺序调用本机普通血缘接口。单个任务仍受 65,536 字符限制，超限就在结果里标 `SQL_TOO_LONG`；不会按分号拆查询，也不会改用只返回剪枝结果的长 SQL 请求。
+
+每个任务报告保留任务号、可识别的 `dag_id` 和原文件起始位置。`analysis` 是服务原样回包；其中行号是任务内行号，**原文件行号 = `start_line` + 任务内行号 − 1**。受支持的转义与分析限制仍以各任务的 `coverage`、`analysis_status` 和未决项为准。退出码 2 表示至少一项未完整解析或请求失败；其他任务的已得结果仍保留。成功回包或切分数量不是识别准召。
+
 ## 2. 实际任务要给哪些材料
 
 - **SQL 和方言**：传原样完整任务，保留前置临时视图、宏和执行设置，并按实际环境选 `spark` 或 `hive`。
