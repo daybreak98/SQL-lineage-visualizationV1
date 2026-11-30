@@ -27,6 +27,7 @@ _GAP_WITHOUT_TEXT_PROOF = "gap_without_text_proof"
 _ROOT_NULL_TEST = "root_null_test"
 JSON_TUPLE_ESCAPE_GAP = "spark_json_tuple_key_escape"
 SPARK_QUOTED_VALUE_GAP = "spark_double_quoted_value"
+CONDITIONAL_VIEW_GAP = "conditional_view_definition"
 
 
 def _possible_spark_column(node):
@@ -76,8 +77,12 @@ def _name(x):
     return str(x or "").strip().replace(chr(96), "").replace('"', "").lower()
 
 
+def _table_parts(t):
+    return tuple(_name(p.name) for p in t.parts)
+
+
 def _table(t):
-    return ".".join(_name(p.name) for p in t.parts)
+    return ".".join(_table_parts(t))
 
 
 def _tokens(node):
@@ -232,6 +237,7 @@ class _Walker:
         self.ambiguous_target = False
         self.reads, self.gaps = [], []
         self.scopes, self.definitions, self.links = {}, {}, {}
+        self.conditional_views, self.conditional_links = {}, {}
         self.rows_seen, self.values_seen, self.slots_seen, self.binding = set(), set(), set(), set()
         self.found = False
         self.selected, self.uncertain_scopes = {}, set()
@@ -283,9 +289,27 @@ class _Walker:
                     continue
                 self.selected[id(scope)] = selected
                 for _, source in selected.values():
-                    if isinstance(source, exp.Table) and _table(source) in self.definitions:
-                        self.links[id(source)] = self.definitions[_table(source)]
+                    if not isinstance(source, exp.Table):
+                        continue
+                    if (definition := self.definitions.get(_table(source))) is not None:
+                        self.links[id(source)] = definition
+                    elif self.conditional_views:
+                        parts = _table_parts(source)
+                        for view, declaration in self.conditional_views.items():
+                            # An omitted database/catalog can be the same
+                            # object, but doesn't prove an exact binding.
+                            n = min(len(parts), len(view))
+                            if n and parts[-n:] == view[-n:]:
+                                self.conditional_links[id(source)] = declaration
+                                break
         return root
+
+    def _note_conditional_view(self, relation):
+        declaration = self.conditional_links.get(id(relation))
+        if declaration is None:
+            return False
+        self.note((), declaration, CONDITIONAL_VIEW_GAP, True)
+        return True
 
     def sources(self, scope):
         if id(scope) in self.uncertain_scopes:
@@ -340,6 +364,8 @@ class _Walker:
     def relation(self, relation, slot, path, mode, evidence, reason):
         if isinstance(relation, Scope):
             self.select(relation, slot, path, mode, evidence, reason)
+        elif self._note_conditional_view(relation):
+            return
         elif (slot is None or slot == self.column) and self.target_match(relation):
             exact = self.target_match(relation) == 1
             if not exact:
@@ -731,6 +757,8 @@ class _Walker:
         for relation in self.sources(scope).values():
             if isinstance(relation, Scope):
                 self.rows(relation, mode)
+            elif self._note_conditional_view(relation):
+                continue
             elif self.target_match(relation):
                 if self.target_match(relation) == 1:
                     self.found = True
@@ -1037,44 +1065,80 @@ class _Walker:
 
 
 def collect_result_demands(statements, source, column, source_schemas=None,
-                           selected_slots=None, macros=None):
+                           selected_slots=None, macros=None, *, script_complete=False):
     """Return path-specific definite reads and bounded gaps for a source carrier."""
     walk = _Walker(source, column, source_schemas)
     roots = []
     bare = None
+    bare_error = None
     current_task = 0
+    known_existing_views = set()
+
+    def flush_bare():
+        if bare is not None:
+            roots.append(bare)
+        elif bare_error is not None:
+            walk.note((), bare_error, "unsupported_output_statement", True)
+
     for statement in statements:
         task = statement.meta.get("pruning_export_task", 0)
         if task != current_task:
-            if bare is not None:
-                roots.append(bare)
-                bare = None
+            flush_bare()
+            bare = bare_error = None
             walk.definitions.clear()
+            walk.conditional_views.clear()
+            known_existing_views.clear()
             current_task = task
+        is_create = isinstance(statement, exp.Create)
+        temporary = is_create and any(isinstance(p, exp.TemporaryProperty)
+                                      for p in (statement.args.get("properties") or exp.Properties()).expressions)
+        sink = statement.this if is_create else None
+        table = sink.this if isinstance(sink, exp.Schema) else sink
+        view = is_create and statement.kind == "VIEW"
+        identity = (tuple(part.name for part in table.parts)
+                    if (view and not temporary and isinstance(table, exp.Table)
+                        and DYNAMIC_NAMESPACE not in table.meta) else None)
+        conditional = view and statement.args.get("exists")
+        if conditional and script_complete and identity and identity in known_existing_views:
+            # The exact view already exists at this point in the task.
+            continue
         query = _result_query(statement)
         if query is None:
             continue
         root = walk.register(query)
+        if root is not None and isinstance(sink, exp.Schema):
+            root.outer_columns = [c.name for c in sink.expressions]
+        if conditional:
+            if isinstance(table, exp.Table):
+                walk.definitions.pop(_table(table), None)
+                walk.conditional_views.setdefault(_table_parts(table), statement)
+            if identity:
+                # It exists after successful DDL, but its live definition
+                # is not established by this text.
+                known_existing_views.add(identity)
+            # A lone terminal declaration describes its proposed SELECT.
+            # A later consumer resolves the live relation, not this scope.
+            bare, bare_error = root, statement if root is None else None
+            continue
         if root is None:
             walk.note((), statement, "unsupported_output_statement", True)
             continue
-        if isinstance(statement, exp.Create):
-            table = statement.this
-            if isinstance(table, exp.Schema):
-                root.outer_columns = [c.name for c in table.expressions]
-                table = table.this
+        if is_create:
             if isinstance(table, exp.Table):
                 walk.definitions[_table(table)] = root
-            if any(isinstance(p, exp.TemporaryProperty)
-                   for p in (statement.args.get("properties") or exp.Properties()).expressions):
+                if not temporary and not statement.args.get("exists"):
+                    walk.conditional_views.pop(_table_parts(table), None)
+            if identity:
+                known_existing_views.add(identity)
+            if temporary:
                 continue
+        bare_error = None
         if isinstance(statement, (exp.Create, exp.Insert)):
             roots.append(root)
             bare = None
         else:
             bare = root
-    if bare is not None:
-        roots.append(bare)
+    flush_bare()
     if "." not in walk.target:
         physical = {
             _table(relation)
