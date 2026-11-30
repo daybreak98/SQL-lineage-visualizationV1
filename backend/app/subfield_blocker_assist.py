@@ -24,6 +24,40 @@ _GAP_ALIASES = {
 }
 
 
+def _sql_length_error(report):
+    details = report.get("detail")
+    return isinstance(details, list) and any(
+        isinstance(error, dict) and error.get("type") == "string_too_long"
+        and isinstance(error.get("loc"), list) and error["loc"][-1:] == ["sql"]
+        for error in details
+    )
+
+
+def recover_export(report, request, post):
+    """Retry only a length-rejected ordinary export on a trusted local callback."""
+    from app.subfield_batch import MAX_EXPORT_BYTES, MAX_SQL_CHARS, _task_slices, analyze_export
+
+    def skipped(reason):
+        return {"status": "NOT_RETRIED", "reason": reason}
+
+    if not _sql_length_error(report):
+        return skipped("原报告不是 SQL 长度超限；保持原样。")
+    if not isinstance(request, dict) or not request.keys() <= {"sql", "dialect", "source_schemas"}:
+        return skipped("只重试普通血缘请求；含剪枝、模板或额外输入的请求保持原样。")
+    sql, dialect, schemas = request.get("sql"), request.get("dialect", "spark"), request.get("source_schemas")
+    if (not isinstance(sql, str) or not MAX_SQL_CHARS < len(sql) <= MAX_EXPORT_BYTES
+            or len(sql.encode("utf-8")) > MAX_EXPORT_BYTES or dialect not in ("spark", "hive")
+            or (schemas is not None and not isinstance(schemas, dict))):
+        return skipped("原请求不符合批量重试范围。")
+    tasks = list(_task_slices(sql, dialect))
+    if len(tasks) < 2 or any("dag_id" not in task or len(part) > MAX_SQL_CHARS for task, part in tasks):
+        return skipped("未确认多任务边界，或某个单任务仍超限；不拆分。")
+    result = analyze_export(sql, dialect, post, source_schemas=schemas)
+    states = [task["status"] for task in result["tasks"]]
+    status = ("RECOVERED" if all(state == "ANALYZED" for state in states)
+              else "PARTIAL" if any(state in ("ANALYZED", "PARTIAL") for state in states) else "RETRY_FAILED")
+    return {"status": status, "result": result}
+
 def _diagnostics(report):
     def collect(data, offset):
         for unknown in data.get("unknowns") or []:
@@ -36,6 +70,8 @@ def _diagnostics(report):
             for code in codes:
                 yield code, line, offset
 
+    if _sql_length_error(report):
+        yield "SQL_TOO_LONG", None, 0
     if "tasks" not in report:
         yield from collect(report, 0)
         return
@@ -115,12 +151,20 @@ def main():
     parser = argparse.ArgumentParser(description="只读整理解析卡点，不改原结论。")
     parser.add_argument("report", type=Path, help="亚字段血缘 API 或批量 CLI 的原 JSON 回包")
     parser.add_argument("--use-model", action="store_true", help="主动启用已配置的模型，只发送卡点代码和次数")
+    parser.add_argument("--recover-export", type=Path, help="显式重试：传入原始普通血缘请求 JSON，仅处理已确认的多任务超限")
+    parser.add_argument("--port", type=int, default=8000, help="只用于重试的本机分析服务端口")
     args = parser.parse_args()
+    if args.recover_export and not 1 <= args.port <= 65535:
+        parser.error("端口必须在 1 到 65535 之间。")
     try:
         report = json.loads(args.report.read_text(encoding="utf-8-sig"))
         if not isinstance(report, dict):
             raise ValueError
         result = advise(report, rank=configured_ranker() if args.use_model else None)
+        if args.recover_export:
+            from app.subfield_batch import _post_lineage
+            original = json.loads(args.recover_export.read_text(encoding="utf-8-sig"))
+            result["recovery"] = recover_export(report, original, lambda payload: _post_lineage(args.port, payload))
     except (OSError, ValueError, AttributeError, TypeError):
         parser.error("无法读取有效的分析报告 JSON。")
     print(json.dumps(result, ensure_ascii=False, indent=2))

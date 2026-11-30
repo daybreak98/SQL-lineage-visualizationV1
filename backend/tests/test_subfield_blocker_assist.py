@@ -95,3 +95,49 @@ def test_formal_api_still_gives_original_keep_and_unknown_when_configured(monkey
         "$.kept": "KEEP", "$.debug": "UNKNOWN"
     }
     assert advise(data)["suggestions"][0]["code"] == "NO_KEY_INVENTORY"
+
+
+def test_opt_in_recovers_rejected_export_by_rerunning_each_original_task():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.middleware.local_delivery import MAX_SQL_CHARS
+    from app.subfield_blocker_assist import recover_export
+
+    def part(n, key):
+        return (f"-- ##### 任务 {n}/2 | dagId: {n} #####\n-- " + "x" * (MAX_SQL_CHARS // 2)
+                + f"\nSELECT get_json_object(payload, '$.{key}') AS result FROM demo.events;\n")
+    pieces = [part(1, "left"), part(2, "right")]
+    request = {"dialect": "spark", "sql": "".join(pieces)}
+    before = deepcopy(request)
+    calls = []
+    with TestClient(app) as client:
+        rejected = client.post("/api/sql/subfield-lineage", json=request)
+        assert rejected.status_code == 422
+        failure = rejected.json()
+        old_failure = deepcopy(failure)
+        assert advise(failure)["suggestions"][0]["code"] == "SQL_TOO_LONG"
+        def post(payload):
+            calls.append(payload)
+            response = client.post("/api/sql/subfield-lineage", json=payload)
+            return response.status_code, response.json()
+        recovered = recover_export(failure, request, post)
+    assert recovered["status"] == "RECOVERED"
+    assert [q["sql"] for q in calls] == pieces
+    assert request == before and failure == old_failure
+    tasks = recovered["result"]["tasks"]
+    assert [(t["http_status"], t["status"]) for t in tasks] == [(200, "ANALYZED"), (200, "ANALYZED")]
+    assert [[u["path"] for u in t["analysis"]["uses"] if u["kind"] == "EXTRACT"] for t in tasks] == [
+        ["$.left"], ["$.right"]
+    ]
+
+
+def test_retry_refuses_unmarked_inputs_and_explicit_pruning_requests():
+    from app.middleware.local_delivery import MAX_SQL_CHARS
+    from app.subfield_blocker_assist import recover_export
+    failure = {"detail": [{"type": "string_too_long", "loc": ["body", "SubfieldRequest", "sql"]}]}
+    request = {"dialect": "spark", "sql": " " * MAX_SQL_CHARS + "SELECT 1"}
+    def never(_):
+        raise AssertionError("unexpected retry")
+    assert recover_export(failure, request, never)["status"] == "NOT_RETRIED"
+    assert recover_export(failure, {**request, "pruning_targets": []}, never)["status"] == "NOT_RETRIED"
+    assert recover_export({"coverage": {"parsed": False}}, request, never)["status"] == "NOT_RETRIED"

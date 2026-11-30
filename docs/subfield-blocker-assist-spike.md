@@ -25,3 +25,17 @@ python -m app.subfield_blocker_assist "C:/temp/analysis.json" --use-model
 请求只带固定诊断代码和次数，不发 SQL、表名、字段名、路径、行号或原始错误。
 模型只决定清单顺序；建议内容和行号来自本地。超时、鉴权失败或无效排序均使用本地清单。
 现在用模拟供应商验证了协议，未验证真实供应商或生产数据。
+
+## 主动恢复一类卡点：多任务导出超限
+
+保留原请求 JSON 和服务返回的 422 错误 JSON。两份文件都留在本机。
+从 `backend` 目录运行，端口默认 8000：
+
+```powershell
+python -m app.subfield_blocker_assist "C:/temp/error-response.json" --recover-export "C:/temp/original-request.json"
+```
+
+只在错误确为 SQL 超限、原请求是普通血缘请求、任务标记完整可核，且每个任务都未超限时才重试。
+保留每段原文及其既有设置、宏和查询，不改原请求或原回包；分别调用本机正式接口，
+在新报告的 `recovery` 中列出各任务回包。有的任务失败时单独标明，不冒充都恢复成功。
+这一步不需要 API Key，也不让模型参与拆分；单任务超限、标记不明或正式剪枝请求只给提示。
