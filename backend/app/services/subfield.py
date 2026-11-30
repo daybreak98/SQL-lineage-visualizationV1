@@ -1,7 +1,7 @@
 """W05: deterministic SQLGlot facts, not an engine or a pruning verifier."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import re
@@ -14,6 +14,7 @@ from sqlglot.optimizer.scope import Scope, traverse_scope
 from sqlglot.tokens import TokenType
 
 from app.services.subfield_parser import neutral_spark_prefix_ordinal, parse_one_slice, parse_with_json_path_positions
+from app.services.subfield_result_parser import read_macro_signature
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,8 @@ class Value:
     exact: Origin | None = None
     generator_ports: frozenset[str] = frozenset()
     source_binding_status: str | None = None
+    # Every input is the result of a same-type native JSON string extraction.
+    union_json_text: bool = False
 
 
 def combine(values, kind="DERIVED"):
@@ -94,6 +97,24 @@ def path_tokens(node):
         else:
             return None
     return tuple(result)
+
+
+def original_simple_json_path(sql, node, tokens):
+    """Accept only a single original literal whose spelling agrees with its tokens."""
+    if tokens is None:
+        return False
+    position = node.meta.get("json_path_position")
+    if not position:
+        return False
+    pieces = ["$"]
+    for kind, value in tokens:
+        if kind == "key" and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", value):
+            pieces.append("." + value)
+        elif kind == "index" and value <= 2**31 - 1:
+            pieces.append(f"[{value}]")
+        else:
+            return False
+    return sql[position["start"]:position["end"]] == "'" + "".join(pieces) + "'"
 
 
 def literal_text_map_key(node):
@@ -209,7 +230,7 @@ def binding_declarations(source_schemas, dialect):
 @dataclass(frozen=True)
 class Macro:
     name: str
-    parameter: str
+    parameters: tuple[str, ...]
     body: exp.Expr
     statement: int
     path_parameter: str | None = None
@@ -294,8 +315,12 @@ def parse_slice(sql, start, end, dialect, line, cache, *, original_recovery_slic
     return cache[key]
 
 
-def macro_definition(sql, tokens, end, terminated, index, cache):
-    """Recognize closed scalar bodies with one source and optional STRING path."""
+def macro_prefix(sql, tokens):
+    return [sql[t.start:t.end + 1].lower() for t in tokens[:3]] == ["create", "temporary", "macro"]
+
+
+def legacy_hive_macro(sql, tokens, end, terminated, index, cache):
+    """Preserve the established Hive one-source/optional path-argument behavior."""
     if len(tokens) < 10 or not terminated:
         return None
     name, lparen, parameter, datatype, rparen = tokens[3:8]
@@ -333,7 +358,50 @@ def macro_definition(sql, tokens, end, terminated, index, cache):
         if isinstance(sub, exp.Anonymous):
             if sub.name.lower() == name.text.lower():
                 return None
-    return Macro(name.text.lower(), parameter.text.lower(), body, index, path_parameter)
+    parameters = (parameter.text.lower(),)
+    return Macro(name.text.lower(), parameters + ((path_parameter,) if path_parameter else ()),
+                 body, index, path_parameter)
+
+
+def fixed_read_macro(sql, tokens, end, terminated, index, cache, dialect):
+    """A closed scalar macro with fixed reads on declared STRING formals."""
+    if (not terminated or len(tokens) < 9 or tokens[4].token_type != TokenType.L_PAREN
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", sql[tokens[3].start:tokens[3].end + 1])):
+        return None
+    # The shared signature grammar admits primitive, ARRAY and MAP types,
+    # not parenthesized type parameters. Leave those outside this proof.
+    close = next((i for i, token in enumerate(tokens[5:], 5)
+                  if token.token_type in {TokenType.L_PAREN, TokenType.R_PAREN}), len(tokens))
+    if close >= len(tokens) - 1 or tokens[close].token_type != TokenType.R_PAREN:
+        return None
+    try:
+        signature = read_macro_signature(sql[tokens[4].end + 1:tokens[close].start], dialect)
+    except SqlglotError:
+        return None
+    if not signature:
+        return None
+    formals = dict(signature)
+    name = tokens[3].text.lower()
+    body_token = tokens[close + 1]
+    body = parse_slice(sql, body_token.start, end, dialect, body_token.line, cache, original_recovery_slice=True)
+    if body is None or isinstance(body, StatementFailure):
+        return None
+    fixed = False
+    for node in body.walk():
+        if (isinstance(node, (exp.Query, exp.UDTF, exp.Star, exp.Window, exp.AggFunc, exp.Command, exp.Alias,
+                              exp.DDL, exp.DML))
+                or (type(node) is exp.Column and (node.table or node.name.lower() not in formals))
+                or (type(node) is exp.Anonymous and node.name.lower() == name)):
+            return None
+        if (dialect == "spark" and type(node) is exp.Literal and node.is_string
+                and (node.meta.get("start") is None or not sql.startswith("'", node.meta["start"]))):
+            return None
+        if type(node) in (exp.JSONExtractScalar, exp.JSONExtract):
+            if (type(node.this) is not exp.Column or formals.get(node.this.name.lower()) != exp.DType.TEXT
+                    or not original_simple_json_path(sql, node.expression, path_tokens(node.expression))):
+                return None
+            fixed = True
+    return Macro(name, tuple(formals), body, index) if fixed else None
 
 
 class Analysis:
@@ -525,9 +593,14 @@ class Analysis:
         evidence = self.evidence(node)
         if self.macro_context is not None:
             macro, _, call_evidence = self.macro_context
+            formal = node.this if isinstance(node, (exp.JSONExtractScalar, exp.JSONExtract)) else node
+            slot = (macro.parameters.index(formal.name.lower()) + 1 if type(formal) is exp.Column
+                    and formal.name.lower() in macro.parameters else None)
+            if slot is None and (len(macro.parameters) == 1 or macro.path_parameter):
+                slot = 1
             evidence["statement"] = macro.statement
             evidence["macro"] = {
-                "name": macro.name, "parameter_slot": 1,
+                "name": macro.name, **({"parameter_slot": slot} if slot is not None else {}),
                 "definition": {"statement": macro.statement, "position": evidence["position"]},
                 "call": call_evidence,
             }
@@ -542,8 +615,7 @@ class Analysis:
                               "inputs": [o.as_dict() for o in inputs], **self.located_evidence(node)})
 
     def use(self, origin, role, clause, kind, node, **extra):
-        if (kind == "EXTRACT" and self.macro_context is None
-                and type(node.expression) is exp.JSONPath):
+        if kind == "EXTRACT" and type(node.expression) is exp.JSONPath:
             # Only the original-input parser supplies a verified literal span.
             path_position = node.expression.meta.get("json_path_position")
             if path_position is not None:
@@ -559,16 +631,19 @@ class Analysis:
             self.unknown("RECURSIVE_MACRO_UNVERIFIED", call, clause)
             return Value(kind="UNKNOWN")
         args = call.expressions
-        if (len(args) != (2 if macro.path_parameter else 1)
+        if (len(args) != len(macro.parameters)
                 or (macro.path_parameter and (type(args[1]) is not exp.Literal or not args[1].is_string))):
             children = [self.expression(a, scope, outputs, role, clause, record=record) for a in args]
             value = combine(children, "UNKNOWN")
             self.unknown("UNSUPPORTED_MACRO_ARGUMENT", call, clause, value.inputs)
             return value
-        value = self.expression(args[0], scope, outputs, role, clause, record=False)
-        if value.exact is None:
-            self.unknown("UNBOUND_MACRO_ARGUMENT", call, clause, value.inputs)
-            return combine((value,), "UNKNOWN")
+        values = {name: self.expression(arg, scope, outputs, role, clause, record=False)
+                  for name, arg in zip(macro.parameters, args, strict=True) if name != macro.path_parameter}
+        if len(values) == 1:
+            value = next(iter(values.values()))
+            if value.exact is None:
+                self.unknown("UNBOUND_MACRO_ARGUMENT", call, clause, value.inputs)
+                return combine((value,), "UNKNOWN")
         call_evidence = self.evidence(call)
         if self.macro_context is not None:
             call_evidence["parent_call"] = self.macro_context[2]
@@ -577,7 +652,7 @@ class Analysis:
         previous_context, previous_path = self.macro_context, self.macro_path_argument
         previous_path_statement = self.macro_path_statement
         self.macro_path_statement = previous_context[0].statement if previous_context else self.statement
-        self.macro_context = (macro, value, call_evidence)
+        self.macro_context = (macro, values, call_evidence)
         self.macro_path_argument = args[1] if macro.path_parameter else None
         self.expanding_macros.add(macro.name)
         try:
@@ -955,7 +1030,8 @@ class Analysis:
         if isinstance(node, (exp.Alias, exp.Paren)):
             return read(node.this)
         if (isinstance(node, exp.Anonymous)
-                and not isinstance(node.parent, exp.Dot) and node.name.lower() in self.macros):
+                and not isinstance(node.parent, exp.Dot) and node.name.lower() in self.macros
+                and (self.dialect != "spark" or self.is_unqualified_builtin(node, node.name.lower()))):
             if self.macro_context is not None and node.name.lower() == self.macro_context[0].name:
                 self.unknown("RECURSIVE_MACRO_UNVERIFIED", node, clause)
                 return Value(kind="UNKNOWN")
@@ -966,9 +1042,10 @@ class Analysis:
             if node.is_star:
                 self.unknown("UNEXPANDED_STAR", node, clause)
                 return Value(kind="UNKNOWN")
-            val = self.macro_context[1] if self.macro_context is not None else (
-                self.resolve(node, scope, outputs, clause)
-            )
+            if self.macro_context is not None:
+                val = self.macro_context[1].get(node.name.lower(), Value(kind="UNKNOWN"))
+            else:
+                val = self.resolve(node, scope, outputs, clause)
             if record:
                 for o in val.inputs:
                     if role != "VALUE" or val.kind == "WHOLE_RAW":
@@ -1001,6 +1078,16 @@ class Analysis:
                 extra = (read(node.expression) if node.expression is not None
                          and not isinstance(node.expression, exp.JSONPath) else Value())
                 return combine((body, extra), "UNKNOWN")
+            if (body.union_json_text and clause in {"SELECT", "WHERE"}
+                    and id(base_node) in self.union_occurrence_producers
+                    and original_simple_json_path(self.sql, path_expression, tokens)):
+                origins = tuple(Origin(o.source, o.column, o.tokens + (("parse", "json"),) + tokens)
+                                for o in body.inputs)
+                if record:
+                    for origin in origins:
+                        self.use(origin, role, clause, "EXTRACT", node)
+                # The call has multiple valid origins rather than one exact carrier.
+                return Value(origins, body.slots, generator_ports=body.generator_ports)
             if record:
                 site = self.union_path_site(node, base_node, scope, role, clause)
                 if site is not None:
@@ -1973,6 +2060,17 @@ class Analysis:
                               "generator_ports": sorted(value.generator_ports),
                               "inputs": [x.as_dict() for x in value.inputs], **evidence})
 
+    def native_json_text_arm(self, arm, projection, value):
+        call = projection.this if type(projection) is exp.Alias else projection
+        if (type(call) not in (exp.JSONExtractScalar, exp.JSONExtract) or type(call.this) is not exp.Column
+                or id(call.this) not in self.direct_json_relations
+                or (not call.this.table and not self.unqualified_union_column(call.this, arm, projection))
+                or value.kind != "EXTRACT" or value.exact is None
+                or not self.is_unqualified_builtin(call, "get_json_object")):
+            return False
+        tokens = path_tokens(call.expression)
+        return value.exact.tokens == tokens and original_simple_json_path(self.sql, call.expression, tokens)
+
     def positional_union_inputs(self, scope, outputs):
         node = scope.expression
         if (not isinstance(node, exp.Union) or node.args.get("distinct") is not False
@@ -2030,15 +2128,24 @@ class Analysis:
         same_names = names is not None and all(verified_names(arm) == names for arm in branches[1:])
         complete_bindings = all(value.kind != "UNKNOWN" for row in bound for _, value in row)
         supported = {"WHOLE_RAW", "EXTRACT", "ELEMENT_STRING", "CONSTANT"}
+        unverified_type = False
         for slot, (name, _) in enumerate(left, 1):
             # Do not combine unresolved slots or arbitrary computations that
             # may have only partial dependencies.
             # Even when both are known, do not preserve either exact identity:
             # set-level type coercion and branch selection are not modeled here.
             values = [items[slot - 1][1] for items in bound]
+            projections = [arm.expression.selects[slot - 1] for arm in branches]
             kind = ("UNION_VALUE" if len(branches) > 2 else "DERIVED") if all(
                 value.kind in supported for value in values) else "UNKNOWN"
             merged[name] = combine(values, kind)
+            if (same_names and complete_bindings
+                    and all(self.native_json_text_arm(arm, item, value)
+                            for arm, item, value in zip(branches, projections, values, strict=True))):
+                # Native GET_JSON_OBJECT returns STRING in Hive and Spark.
+                merged[name] = replace(merged[name], union_json_text=True)
+            else:
+                unverified_type = True
             # Slot identity follows the validated positional layout even when
             # the selected value or its common runtime type is unknown.
             item = branches[0].expression.selects[slot - 1]
@@ -2051,7 +2158,6 @@ class Analysis:
                      bound[i - 1][slot - 1][0], projection_site=True)["position"]}
                 for i, branch in enumerate(branches, 1)]
             if same_names and complete_bindings and any(value.kind == "WHOLE_RAW" for value in values):
-                projections = [arm.expression.selects[slot - 1] for arm in branches]
                 bare = [item.this if type(item) is exp.Alias else item for item in projections]
                 if all(
                     (type(item) is exp.Column and not item.is_star
@@ -2062,25 +2168,26 @@ class Analysis:
                     for item, value, arm, projection in zip(bare, values, branches, projections, strict=True)
                 ):
                     self.union_readable_slots.add((scope, slot))
-        self.unknown("UNION_ALL_TYPE_COERCION_UNVERIFIED", node)
+        if unverified_type:
+            self.unknown("UNION_ALL_TYPE_COERCION_UNVERIFIED", node)
         return merged
 
-    def parse_slices(self, *, hive_macros=False, reliable=False, cache=None):
+    def parse_slices(self, *, read_macros=False, reliable=False, cache=None, parts=None):
         if cache is None:
             cache = {}
         statements = []
-        authentic_spark = (reliable and not hive_macros and self.dialect == "spark"
+        authentic_spark = (reliable and self.dialect == "spark"
                             and not any(tag in self.sql for tag in ("${", "{%", "{{")))
-        for idx, (tokens, end, terminated) in enumerate(
-            statement_parts(self.sql, self.dialect, reliable=reliable), 1
-        ):
+        if parts is None:
+            parts = statement_parts(self.sql, self.dialect, reliable=reliable)
+        for idx, (tokens, end, terminated) in enumerate(parts, 1):
             start = tokens[0].start
-            if hive_macros:
-                prefix = [self.sql[t.start:t.end + 1].lower() for t in tokens[:3]]
-                if prefix == ["create", "temporary", "macro"]:
-                    macro = macro_definition(self.sql, tokens, end, terminated, idx, cache)
-                    statements.append((idx, macro, tokens))
-                    continue
+            if read_macros and macro_prefix(self.sql, tokens):
+                macro = legacy_hive_macro(self.sql, tokens, end, terminated, idx, cache) if self.dialect == "hive" else None
+                if macro is None:
+                    macro = fixed_read_macro(self.sql, tokens, end, terminated, idx, cache, self.dialect)
+                statements.append((idx, macro, tokens))
+                continue
             node = parse_slice(self.sql, start, end, self.dialect, tokens[0].line, cache,
                                original_recovery_slice=authentic_spark)
             statements.append((idx, node, None))
@@ -2091,12 +2198,27 @@ class Analysis:
         recovered = 0
         statements = []
         try:
-            if self.dialect == "hive" and re.search(r"\bmacro\b", self.sql, re.IGNORECASE):
+            has_macro_word = re.search(r"\bmacro\b", self.sql, re.IGNORECASE)
+            spark_macro_parts = None
+            # Statically read explicit warehouse macro DDL without asserting
+            # that standard Spark can execute that statement.
+            if (self.dialect == "spark" and has_macro_word
+                    and not any(tag in self.sql for tag in ("${", "{%", "{{"))):
+                try:
+                    parts = list(statement_parts(self.sql, self.dialect, reliable=True))
+                except SqlglotError:
+                    parts = ()
+                if any(macro_prefix(self.sql, tokens) for tokens, _, _ in parts):
+                    spark_macro_parts = parts
+            if spark_macro_parts is not None:
+                statements = self.parse_slices(read_macros=True, reliable=True, parts=spark_macro_parts)
+                parsed = not any(isinstance(node, StatementFailure) for _, node, _ in statements)
+            elif self.dialect == "hive" and has_macro_word:
                 cache = {}
-                slices = self.parse_slices(hive_macros=True, cache=cache)
+                slices = self.parse_slices(read_macros=True, cache=cache)
                 parsed = not any(isinstance(node, StatementFailure) for _, node, _ in slices)
                 statements = slices if parsed else self.parse_slices(
-                    hive_macros=True, reliable=True, cache=cache
+                    read_macros=True, reliable=True, cache=cache
                 )
             else:
                 try:

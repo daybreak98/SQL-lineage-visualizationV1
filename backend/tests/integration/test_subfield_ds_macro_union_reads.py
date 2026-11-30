@@ -1,0 +1,105 @@
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def analyze(sql, dialect="spark"):
+    with TestClient(app) as client:
+        response = client.post("/api/sql/subfield-lineage", json={"sql": sql, "dialect": dialect})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def source_text(sql, position):
+    return sql[position["start"]:position["end"]]
+
+
+def output(facts, name):
+    return next(row for row in facts["mappings"] if row["root"] and row["output"] == name)
+
+
+MACRO = "CREATE TEMPORARY MACRO pick(doc STRING) get_json_object(doc, '$.k');\n"
+CALL = "SELECT pick(e.payload) AS picked FROM db.events e"
+
+
+def test_fixed_json_macro_preserves_definition_call_source_and_output():
+    sql = MACRO + CALL
+    facts = analyze(sql)
+    extracts = [use for use in facts["uses"] if use["kind"] == "EXTRACT"]
+    assert len(extracts) == 1, facts["unknowns"]
+    read = extracts[0]
+    assert facts["coverage"]["parsed"]
+    assert (read["source"], read["column"], read["path"]) == ("db.events", "payload", "$.k")
+    macro = read["macro"]
+    assert macro["definition"]["statement"] == 1
+    assert source_text(sql, macro["definition"]["position"]) == "get_json_object"
+    assert macro["call"]["statement"] == 2
+    assert source_text(sql, macro["call"]["position"]) == "pick"
+    assert source_text(sql, read["json_path_position"]) == "'$.k'"
+    assert {row["path"] for row in output(facts, "picked")["inputs"]} == {"$.k"}
+
+
+def test_redefined_macro_does_not_claim_an_exact_read():
+    facts = analyze(MACRO + MACRO.replace("$.k", "$.new") + CALL)
+    assert not any(read["kind"] == "EXTRACT" for read in facts["uses"])
+    assert "MACRO_REDEFINITION" in {gap["code"] for gap in facts["unknowns"]}
+
+
+def test_hive_macro_binds_each_fixed_read_to_its_own_argument():
+    # Reduced from the DS shape: two STRINGs, ARRAY<MAP<...>>, scalar body, and INSERT caller.
+    sql = (
+        "CREATE TEMPORARY MACRO pick(first_doc STRING, second_doc STRING, alternatives ARRAY<MAP<STRING,STRING>>) "
+        "CASE WHEN size(alternatives)>0 THEN get_json_object(second_doc, '$.b') "
+        "ELSE get_json_object(first_doc, '$.a') END;\n"
+        "INSERT OVERWRITE TABLE db.out SELECT pick(e.left_doc, e.right_doc, e.options) AS picked FROM db.events e"
+    )
+    facts = analyze(sql, "hive")
+    extracts = [read for read in facts["uses"] if read["kind"] == "EXTRACT"]
+    assert {(read["source"], read["column"], read["path"], read["macro"]["parameter_slot"])
+            for read in extracts} == {("db.events", "left_doc", "$.a", 1), ("db.events", "right_doc", "$.b", 2)}
+    for read in extracts:
+        assert source_text(sql, read["macro"]["call"]["position"]) == "pick"
+        assert source_text(sql, read["json_path_position"]) == "'" + read["path"] + "'"
+    assert facts["coverage"]["parsed"]
+    assert {(row["column"], row["path"]) for row in output(facts, "picked")["inputs"]} == {
+        ("left_doc", "$.a"), ("right_doc", "$.b"), ("options", "$")}
+
+
+def test_macro_does_not_treat_a_collection_formal_as_a_json_string():
+    facts = analyze(
+        "CREATE TEMPORARY MACRO pick(doc ARRAY<MAP<STRING,STRING>>) get_json_object(doc, '$.k');\n" + CALL,
+        "hive",
+    )
+    assert not any(row["kind"] == "EXTRACT" for row in facts["uses"])
+    assert "UNSUPPORTED_MACRO_DEFINITION" in {gap["code"] for gap in facts["unknowns"]}
+
+
+def union_read(right):
+    return (
+        "SELECT get_json_object(x.p, '$.k') AS picked FROM ("
+        "SELECT get_json_object(a.payload, '$.parcel') AS p FROM db.a a UNION ALL "
+        f"SELECT {right} AS p FROM db.b b) x"
+    )
+
+
+@pytest.mark.parametrize("dialect", ["hive", "spark"])
+def test_json_read_after_two_proven_text_arms_returns_both_origins(dialect):
+    sql = union_read("get_json_object(b.payload, '$.parcel')")
+    facts = analyze(sql, dialect)
+    outer = [read for read in facts["uses"] if read["kind"] == "EXTRACT"
+             and read["position"]["start"] == sql.index("get_json_object")]
+    expected = {("db.a", "payload", "$.parcel::json.k"), ("db.b", "payload", "$.parcel::json.k")}
+    assert {(read["source"], read["column"], read["path"]) for read in outer} == expected
+    assert all(source_text(sql, read["json_path_position"]) == "'$.k'" for read in outer)
+    assert {(row["source"], row["column"], row["path"]) for row in output(facts, "picked")["inputs"]} == expected
+    assert not {"UNION_ALL_TYPE_COERCION_UNVERIFIED", "UNKNOWN_JSON_INPUT"} & {
+        gap["code"] for gap in facts["unknowns"]}
+
+
+def test_unproven_arm_type_does_not_treat_set_conversion_as_identity():
+    facts = analyze(union_read("CAST(b.payload AS STRING)"), "hive")
+    extracts = {(read["source"], read["path"]) for read in facts["uses"] if read["kind"] == "EXTRACT"}
+    assert extracts == {("db.a", "$.parcel")}
+    assert {"UNION_ALL_TYPE_COERCION_UNVERIFIED", "UNKNOWN_JSON_INPUT"} <= {
+        gap["code"] for gap in facts["unknowns"]}

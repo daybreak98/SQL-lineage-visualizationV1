@@ -571,7 +571,8 @@ def _is_formal_type(kind: exp.Expression | None) -> bool:
             and all(_is_formal_type(item) for item in kind.expressions))
 
 
-def _read_macro_formals(text: str, dialect: Dialect) -> tuple[str, ...] | None:
+def read_macro_signature(text: str, dialect: Dialect | str) -> tuple[tuple[str, exp.DType], ...] | None:
+    """Read formal names and types without interpreting the body or its binding."""
     text = text.strip()
     if not text:
         return ()
@@ -595,8 +596,13 @@ def _read_macro_formals(text: str, dialect: Dialect) -> tuple[str, ...] | None:
                 or not _FORMAL_NAME.fullmatch(column.name)
                 or not _is_formal_type(column.args.get("kind"))):
             return None
-        parameters.append(column.name.lower())
-    return tuple(parameters) if len(parameters) == len(set(parameters)) else None
+        parameters.append((column.name.lower(), column.args["kind"].this))
+    return tuple(parameters) if len(parameters) == len({name for name, _ in parameters}) else None
+
+
+def _read_macro_formals(text: str, dialect: Dialect) -> tuple[str, ...] | None:
+    signature = read_macro_signature(text, dialect)
+    return None if signature is None else tuple(name for name, _ in signature)
 
 
 def _read_macro(sql: str, start: int, end: int, dialect: Dialect, lines: list[int], match: re.Match):
