@@ -99,7 +99,7 @@ def path_tokens(node):
     return tuple(result)
 
 
-def original_simple_json_path(sql, node, tokens):
+def original_simple_json_path(sql, node, tokens, *, hive_double_quotes=False):
     """Accept only a single original literal whose spelling agrees with its tokens."""
     if tokens is None:
         return False
@@ -114,7 +114,9 @@ def original_simple_json_path(sql, node, tokens):
             pieces.append(f"[{value}]")
         else:
             return False
-    return sql[position["start"]:position["end"]] == "'" + "".join(pieces) + "'"
+    raw = sql[position["start"]:position["end"]]
+    path = "".join(pieces)
+    return raw == f"'{path}'" or (hive_double_quotes and raw == f'"{path}"')
 
 
 def literal_text_map_key(node):
@@ -375,6 +377,13 @@ def legacy_hive_macro(sql, tokens, end, terminated, index, cache):
                  body, index, path_parameter)
 
 
+def json_read_base(node):
+    """Follow only nested JSON extractions back to their original argument."""
+    while type(node) in (exp.JSONExtractScalar, exp.JSONExtract):
+        node = node.this
+    return node
+
+
 def fixed_read_macro(sql, tokens, end, terminated, index, cache, dialect):
     """A closed scalar macro with fixed reads on declared STRING formals."""
     if (not terminated or len(tokens) < 9 or tokens[4].token_type != TokenType.L_PAREN
@@ -409,8 +418,10 @@ def fixed_read_macro(sql, tokens, end, terminated, index, cache, dialect):
                 and (node.meta.get("start") is None or not sql.startswith("'", node.meta["start"]))):
             return None
         if type(node) in (exp.JSONExtractScalar, exp.JSONExtract):
-            if (type(node.this) is not exp.Column or formals.get(node.this.name.lower()) != exp.DType.TEXT
-                    or not original_simple_json_path(sql, node.expression, path_tokens(node.expression))):
+            base = json_read_base(node)
+            if (type(base) is not exp.Column or formals.get(base.name.lower()) != exp.DType.TEXT
+                    or not original_simple_json_path(sql, node.expression, path_tokens(node.expression),
+                                                     hive_double_quotes=dialect == "hive")):
                 return None
             fixed = True
     return Macro(name, tuple(formals), body, index) if fixed else None
@@ -605,7 +616,7 @@ class Analysis:
         evidence = self.evidence(node)
         if self.macro_context is not None:
             macro, _, call_evidence = self.macro_context
-            formal = node.this if isinstance(node, (exp.JSONExtractScalar, exp.JSONExtract)) else node
+            formal = json_read_base(node)
             slot = (macro.parameters.index(formal.name.lower()) + 1 if type(formal) is exp.Column
                     and formal.name.lower() in macro.parameters else None)
             if slot is None and (len(macro.parameters) == 1 or macro.path_parameter):

@@ -75,6 +75,33 @@ def test_macro_does_not_treat_a_collection_formal_as_a_json_string():
     assert "UNSUPPORTED_MACRO_DEFINITION" in {gap["code"] for gap in facts["unknowns"]}
 
 
+OPAQUE_MACRO = (
+    "CREATE TEMPORARY MACRO pick(first_doc STRING, second_doc STRING, fallback_doc STRING) "
+    'unknown_udf(if(get_json_object(second_doc,"$.tag")!=\'\', '
+    "get_json_object(get_json_object(second_doc,'$.parcel'),'$.key'), fallback_doc));\n"
+    "SELECT pick(e.left_doc, e.right_doc, e.fallback_doc) AS picked FROM db.events e"
+)
+
+
+def test_hive_macro_records_the_bound_reads_before_an_unknown_function():
+    facts = analyze(OPAQUE_MACRO, "hive")
+    reads = [row for row in facts["uses"] if row["kind"] == "EXTRACT"]
+    paths = {"$.tag": '"$.tag"', "$.parcel": "'$.parcel'", "$.parcel::json.key": "'$.key'"}
+    assert {read["path"] for read in reads} == paths.keys()
+    for read in reads:
+        assert (read["source"], read["column"], read["macro"]["parameter_slot"]) == ("db.events", "right_doc", 2)
+        assert source_text(OPAQUE_MACRO, read["macro"]["definition"]["position"]) == "get_json_object"
+        assert source_text(OPAQUE_MACRO, read["macro"]["call"]["position"]) == "pick"
+        assert source_text(OPAQUE_MACRO, read["json_path_position"]) == paths[read["path"]]
+    assert output(facts, "picked")["kind"] == "UNKNOWN"
+    assert "UNKNOWN_FUNCTION" in {gap["code"] for gap in facts["unknowns"]}
+
+
+def test_spark_macro_does_not_treat_hive_double_quotes_as_a_proven_path():
+    facts = analyze(OPAQUE_MACRO, "spark")
+    assert not any(read["kind"] == "EXTRACT" for read in facts["uses"])
+
+
 def union_read(right):
     return (
         "SELECT get_json_object(x.p, '$.k') AS picked FROM ("
