@@ -37,7 +37,7 @@ $result.pruning.entries | Select-Object path, status, reason
 ## 2. 实际任务要给哪些材料
 
 - **SQL 和方言**：传原样完整任务，保留前置临时视图、宏和执行设置，并按实际环境选 `spark` 或 `hive`。
-- **主表和 JSON 列**：在 `pruning_targets` 填全限定物理表名和列名，不填 SQL 别名。可以传多个表列组合。遇到同名列或 `SELECT *`，补同版本的列目录；只有目录确实完整才设 `complete: true`。
+- **主表和 JSON 列**：在 `pruning_targets` 填全限定物理表名和列名，不填 SQL 别名。可以传多个表列组合。遇到同名列或 `SELECT *`，补实际运行版本的列目录。只有 `columns` 确实列齐了才设 `complete: true`，并填写非空的 `version`（版本）和 `evidence`（来源，如同版 DDL）；缺任一项，不能靠这份目录排除同名列的其他来源。
 - **待查键**：有明确范围就传 `paths`。常见写法包括 `$.item.id`、`$.items[0].id`、`$["带点的.键"]`。想检查该列的全部键，省略 `paths`，并提供完整键目录。没有目录时也能查，但只会列出从 SQL 识别到的键；未返回的键不等于可剪。
 - **UDF**：能提供同版本的 SQL 宏定义时，把 `CREATE TEMPORARY MACRO ...` 放进 SQL 原文或 `udf_sql`；分析器从调用处识别实际入参。只给函数名或无法核对定义时，受该函数影响且无独立证据的路径保持 `UNKNOWN`。如果能追到该路径给哪次调用供值，理由会标明原 SQL 行号、函数名和实参序号；补该运行版本中这个参数怎样影响返回值的说明，同名函数需按实际绑定核对。
 
@@ -49,6 +49,8 @@ $result.pruning.entries | Select-Object path, status, reason
     "demo.events": {
       "columns": ["payload"],
       "complete": true,
+      "version": "demo-ddl-v1",
+      "evidence": "示例表 DDL",
       "json_paths": {"payload": ["$.item.id", "$.country", "$.debug"]}
     }
   },
@@ -56,7 +58,7 @@ $result.pruning.entries | Select-Object path, status, reason
 }
 ```
 
-`pruning.targets[].inventory_complete: false` 表示没有提供显式候选或键目录，只能检查从 SQL 中识别到的路径。为 `true` 也不表示系统已经核实目录真实、完整或同版。
+`pruning.targets[].inventory_complete: false` 表示没有提供显式候选或键目录，只能检查从 SQL 中识别到的路径。这个字段只说明待查 JSON 键的范围，和表的列目录 `complete` 是两回事；为 `true` 也不表示系统已核实目录真实、完整或同版。
 
 没传待查键或键目录时，若 SQL 确实沿 `$.exp_params::json.ad_placement_params::json.is_ad_photo` 读到最终结果，自动结果也会检查沿途已证的 `$.exp_params::json.ad_placement_params`。这不会补猜 SQL 没读过的键。传了 `paths` 则仍只检查指定项。
 
@@ -99,6 +101,8 @@ LATERAL VIEW EXPLODE(SPLIT(GET_JSON_OBJECT(e.payload, '$.items'), ',')) x AS ite
 ```
 
 即使只输出 `id`，`$.items` 仍决定普通内展开会不会产出行，所以本例该键不可剪。此证据只覆盖能确认原生绑定的 Spark 非 OUTER 展开：两参逗号 `SPLIT`，或无选项的固定 `ARRAY<STRING>` / `ARRAY<MAP<STRING,STRING>>` 的 `FROM_JSON`。不会把变换后的子路径当成原表字段；动态参数、未知函数、同名重绑定或无法辨认的来源继续保守。
+
+**展开函数的输入是一条子查询时，也要往里追。** Spark 的 `FROM explode((SELECT ...))` 和 `CROSS JOIN LATERAL explode((SELECT ...))` 都是这样：如果子查询用 `$.items` 决定展开哪些元素，即使外层只写 `COUNT(*)`，删掉 `$.items` 也可能改变行数。分析结果会标出子查询里的读取证据；同列不影响结果的键不会因此一并保留。
 
 **不确定原因列出了 SET。** 当未核实的活跃设置阻碍判定，`pruning.entries[].reason` 可能给出原 SQL 行号和键名（最多 3 项，不返回值）。先核对实际运行版本中的配置作用。列出该键不是说它一定改变结果，也不表示缺口只有这一个；不要为了得到可剪结论先临时删掉配置。
 
