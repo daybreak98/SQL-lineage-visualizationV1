@@ -34,3 +34,7 @@ data/metadata.db
 dist/
 build/
 *.db.bak
+
+# The offline archive bundles SQLGlot from the pinned distribution.
+/json-subfield-lineage/scripts/cli/vendor/
+/json-subfield-lineage/outputs/
