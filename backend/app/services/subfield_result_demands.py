@@ -1,4 +1,5 @@
 """Backward demand walk from final result values and row controls."""
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from sqlglot.jsonpath import parse as parse_path
 from sqlglot.optimizer import scope as sqlglot_scope
 from sqlglot.optimizer.scope import Scope, ScopeType, build_scope
 
+from app.services.subfield_input_order import declared_input_order
 from app.services.subfield_result_parser import spark_generator_array, spark_generator_call, spark_generator_contract
 from app.services.subfield_template_relations import DYNAMIC_NAMESPACE, possibly_names_source
 
@@ -280,9 +282,11 @@ def _result_scopes(root):
 
 
 class _Walker:
-    def __init__(self, source, column, schemas, exact_temp_names=(), udf_fields=()):
+    def __init__(self, source, column, schemas, exact_temp_names=(), udf_fields=(), *, spark=False):
         self.target, self.column = _name(source), _name(column)
         self.schemas, self.schema_spellings = {}, {}
+        self.input_orders = {}
+        schema_counts = Counter(_name(key) for key in (schemas or {})) if spark else {}
         for table, spec in (schemas or {}).items():
             columns = spec.get("columns") if isinstance(spec, Mapping) else spec
             if not isinstance(columns, (Mapping, list, tuple, set)):
@@ -293,6 +297,12 @@ class _Walker:
             spellings = [c.get("name") if isinstance(c, Mapping) else c for c in columns]
             self.schemas[_name(table)] = ({_name(c) for c in spellings}, complete)
             self.schema_spellings[_name(table)] = {c for c in spellings if isinstance(c, str)}
+            if (spark and complete and spec.get("select_star_order") and schema_counts[_name(table)] == 1
+                    and isinstance(columns, list) and len(self.schemas[_name(table)][0]) == len(columns)
+                    and all(isinstance(c, str) and simple_name(c) for c in columns)):
+                order = declared_input_order(spec["select_star_order"], spec["version"], self.schemas[_name(table)][0])
+                if order:
+                    self.input_orders[table] = tuple(_name(c) for c in order)
         self.ambiguous_target = False
         self.reads, self.gaps = [], []
         self.scopes, self.definitions, self.links = {}, {}, {}
@@ -309,6 +319,9 @@ class _Walker:
         # Diagnostic-only state. Never wrap the existing evidence: Hive's
         # member lookup and reparse checks need the original anchor and tags.
         self.opaque_inputs = {}
+        # A nested expression can lose the argument position while still
+        # resolving a concrete path on the requested physical column.
+        self.opaque_paths = set()
         self._active_opaque_input = None
         self.udf_fields = udf_fields
         self.udf_field_sites = set()
@@ -440,6 +453,10 @@ class _Walker:
             with self._at_view_time(capture):
                 return self.can_bind(relation, name)
         if isinstance(relation, exp.Table):
+            if aliases := relation.alias_column_names:
+                # An alias list replaces the visible column names even when
+                # we lack the order needed to map them back to storage.
+                return name in {_name(alias) for alias in aliases}
             columns, complete = self.schemas.get(_table(relation), (set(), False))
             if name in columns or (self.target_match(relation) and name == self.column):
                 return True
@@ -492,18 +509,39 @@ class _Walker:
             scope, node = relation, choices[0]
         return False
 
+    def _physical_alias_slot(self, relation, slot):
+        if DYNAMIC_NAMESPACE in relation.meta or not all(simple_name(p.name) for p in relation.parts):
+            return None
+        order = self.input_orders.get(".".join(part.name for part in relation.parts))
+        aliases = relation.alias_column_names
+        if not order or len(aliases) != len(order) or not all(simple_name(a) for a in aliases):
+            return None
+        folded = [_name(a) for a in aliases]
+        if len(set(folded)) != len(folded) or slot not in folded:
+            return None
+        return order[folded.index(slot)]
+
     def relation(self, relation, slot, path, mode, evidence, reason):
         if isinstance(relation, Scope):
             self.select(relation, slot, path, mode, evidence, reason)
         elif self._note_conditional_view(relation):
             return
-        elif (slot is None or slot == self.column) and self.target_match(relation):
-            exact = self.target_match(relation) == 1
+        elif match := self.target_match(relation):
+            if slot is not None and relation.alias_column_names:
+                slot = self._physical_alias_slot(relation, slot)
+                if slot is None:
+                    self.note(path, evidence, "unverified_table_column_order", True)
+                    return
+            if slot is not None and slot != self.column:
+                return
+            exact = match == 1
             if not exact:
                 reason = ("unresolved_source_namespace" if DYNAMIC_NAMESPACE in relation.meta
                           else "unqualified_source")
             gap = not exact or mode not in {"read", _READ_WITHOUT_TEXT_PROOF, _ROOT_NULL_TEST}
             self.note(path, evidence, reason, gap, root_null_test=mode == _ROOT_NULL_TEST)
+            if exact and mode == "opaque" and path and slot == self.column:
+                self.opaque_paths.add(path)
             site = self._active_opaque_input
             if exact and mode == "opaque" and path and site is not None:
                 function, line, argument, context = site
@@ -866,7 +904,7 @@ class _Walker:
         columns, complete = self.schemas.get(_table(source), (set(), False))
         # The pruning target is usually itself positive evidence to can_bind;
         # it cannot override a complete source schema excluding the column.
-        if complete and name not in columns:
+        if complete and not source.alias_column_names and name not in columns:
             return False
         # Ordinary explode emits zero rows for a null array, unlike OUTER.
         # Only the original extractor can witness this row-count dependency.
@@ -875,6 +913,8 @@ class _Walker:
 
     def _input_has_exact_name(self, relation, name):
         if isinstance(relation, exp.Table):
+            if relation.alias_column_names:
+                return DYNAMIC_NAMESPACE not in relation.meta and name in relation.alias_column_names
             return (DYNAMIC_NAMESPACE not in relation.meta
                     and name in self.schema_spellings.get(_table(relation), ()))
         # Here the relation is an input to the sorting scope, so its
@@ -1105,7 +1145,10 @@ class _Walker:
         elif wildcard and path:
             # A wildcard can aggregate matches into a new JSON result. An
             # index into that result is not an index into the input array.
-            self.value(value, scope, tokens, "gap", evidence, "wildcard_result_shape", alias_first)
+            # Keep an already bound input eligible for discovery. An
+            # ambiguous column still downgrades this to an unbound gap.
+            input_mode = "opaque" if mode in {"read", "opaque"} else "gap"
+            self.value(value, scope, tokens, input_mode, evidence, "wildcard_result_shape", alias_first)
         elif exact:
             # A downstream JSON path on a proven text extraction parses its
             # result again; it does not traverse the original JSON object.
@@ -1409,14 +1452,15 @@ def collect_result_demands(statements, source, column, source_schemas=None,
                 gaps.append(row)
     opaque = {p: loc for p, loc in results[0]["opaque_inputs"].items()
               if all(result["opaque_inputs"].get(p) == loc for result in results[1:])}
+    opaque_paths = set.intersection(*(r["opaque_paths"] for r in results))
     udf_field_sites = set.intersection(*(r["udf_field_sites"] for r in results))
     return {"reads": reads, "gaps": gaps, "complete": all(result["complete"] for result in results),
-            "opaque_inputs": opaque, "udf_field_sites": udf_field_sites}
+            "opaque_inputs": opaque, "opaque_paths": opaque_paths, "udf_field_sites": udf_field_sites}
 
 
 def _collect_result_demands(statements, source, column, source_schemas, selected_slots,
                             script_complete, spark, default_temp_plan, exact_temp_names, udf_fields):
-    walk = _Walker(source, column, source_schemas, exact_temp_names, udf_fields)
+    walk = _Walker(source, column, source_schemas, exact_temp_names, udf_fields, spark=spark)
     view_times = {}
     roots = []
     bare = None
@@ -1535,4 +1579,5 @@ def _collect_result_demands(statements, source, column, source_schemas, selected
     if not walk.found:
         walk.note((), None, "source_not_bound_in_result", True)
     return {"reads": walk.reads, "gaps": walk.gaps, "complete": walk.found,
-            "opaque_inputs": walk.opaque_inputs, "udf_field_sites": walk.udf_field_sites}
+            "opaque_inputs": walk.opaque_inputs, "opaque_paths": walk.opaque_paths,
+            "udf_field_sites": walk.udf_field_sites}

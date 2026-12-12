@@ -67,6 +67,14 @@ $result.pruning.entries | Select-Object path, status, reason
 
 运行亚字段接口使用锁定的 SQLGlot 30.31.0。接口若返回 UNSUPPORTED_SQLGLOT_VERSION，请在后端实际使用的环境重新安装 backend/requirements.txt；此时不会把不兼容解析结果当成有效结论。
 
+### 怎样核对自动发现的路径
+
+未填写待查路径和键目录时，查询页将需要补证的键列在「待核对路径」中。展开后可看原因和已有的 SQL 行号。复制结果中的 `pending_subfields` 对应这个区域。判定覆盖率和标注召回率都按路径含义去重。例如 `$.a.b` 和 `$["a"]["b"]` 算一项，`$["a.b"]`、`$.a::json.b` 各算一项。同一路径有相互冲突的结果时，先列入待核对。
+
+- 长 SQL 超过 65,536 字符时，剪枝接口只走最终结果回推。已经定位到源列的 UDF 实参取键也会进入自动候选。若只有实参位置，仍需核对函数实际怎样使用该值。没有其他证据时，状态为 `UNKNOWN`。
+- 对 `$.items[*].id`，自动清单列出具体的数组路径 `$.items`，证据保留原选择器。直接返回取值时该数组为 `KEEP`，只有未知函数消费时为 `UNKNOWN`。根数组 `$[*].id` 没有可列出的具体父键。
+- 已点名路径时按请求范围处理。有键目录时沿用已有目录逻辑。自动补充遵循现有 5,000 项上限，优先保留已识别的项目。
+
 ## 2. 实际任务要给哪些材料
 
 - **SQL 和方言**：传原样完整任务，保留前置临时视图、宏和执行设置，并按实际环境选 `spark` 或 `hive`。
@@ -74,7 +82,33 @@ $result.pruning.entries | Select-Object path, status, reason
 - **待查键**：有明确范围就传 `paths`。常见写法包括 `$.item.id`、`$.items[0].id`、`$["带点的.键"]`。想检查该列的全部键，省略 `paths`，并提供完整键目录。没有目录时也能查，但只会列出从 SQL 识别到的键；未返回的键不等于可剪。
 - **UDF**：能提供同版本的 SQL 宏定义时，把 `CREATE TEMPORARY MACRO ...` 放进 SQL 原文或 `udf_sql`；分析器从调用处识别实际入参。只给函数名或无法核对定义时，受该函数影响且无独立证据的路径保持 `UNKNOWN`。如果能追到该路径给哪次调用供值，理由会标明原 SQL 行号、函数名和实参序号；补该运行版本中这个参数怎样影响返回值的说明，同名函数需按实际绑定核对。
 
-例如，要用键目录检查上例的列，将下面两个字段放进上一个请求，保留原 `sql` 和 `dialect`：
+Spark 直接引用物理表并按位置改列名时，例如 `FROM demo.events AS e(payload, extra)`，别名的第二列 `e.extra` 对应真实输入的第二列。若要判定它是否来自物理列 `payload`，可以在 `source_schemas` 提供已有的同版本列顺序声明。以下例子中第二列正是物理列 `payload`。
+
+```json
+{
+  "source_schemas": {
+    "demo.events": {
+      "columns": ["payload", "extra"],
+      "complete": true,
+      "version": "v1",
+      "evidence": "同版 DDL",
+      "select_star_order": {
+        "profile": "SPARK_VISIBLE_INPUT_ORDER",
+        "version": "v1",
+        "column_count": 2,
+        "members": [
+          {"name": "extra", "source_ordinal": 1},
+          {"name": "payload", "source_ordinal": 2}
+        ]
+      }
+    }
+  }
+}
+```
+
+顺序声明沿用现有的 64 列上限。缺少声明、版本过期或别名列表有歧义时，相关点名键返回 `SOURCE_BINDING_UNRESOLVED`，独立确认的读取仍然有效。
+
+例如，要用键目录检查本文开头的列，将下面两个字段放进原请求，保留原 `sql` 和 `dialect`。
 
 ```json
 {

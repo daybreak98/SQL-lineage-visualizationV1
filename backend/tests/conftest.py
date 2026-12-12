@@ -11,13 +11,14 @@ if str(backend_root) not in sys.path:
 from app.db import sqlite as sqlite_db
 
 TEST_DB_PATH = backend_root / ".pytest_cache" / "metadata_test.db"
+# Importing app.main during collection runs migrations before any fixture.
+TEST_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 sqlite_db.DB_PATH = TEST_DB_PATH
 
 
 @pytest.fixture(autouse=True)
 def isolated_metadata_db():
     sqlite_db.DB_PATH = TEST_DB_PATH
-    TEST_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     if TEST_DB_PATH.exists():
         TEST_DB_PATH.unlink()
     sqlite_db.run_migrations()

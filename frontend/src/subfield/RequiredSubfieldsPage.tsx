@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { analyzeSubfieldSql } from '../api/client';
-import { readPruning } from './PruningResults';
+import { readPruning, type PruningResult } from './PruningResults';
 import './required-subfields.css';
 
 type Target = { source: string; column: string };
@@ -17,6 +17,7 @@ type RequiredResult = {
   table: string;
   field: string;
   required_subfields: string[];
+  pending_subfields: { path: string; reason: string; lines: number[] }[];
   recall: { hits: number; labels: number; rate: number } | null;
   path_check?: PathCheck;
   coverage: { checked: number; candidates: number; rate: number | null };
@@ -46,6 +47,38 @@ function pathIdentity(path: string): string {
   return JSON.stringify(steps);
 }
 
+function groupPaths(entries: PruningResult['entries'], target: Target) {
+  const groups = new Map<string, { path: string; status: keyof typeof statuses; rows: PruningResult['entries'] }>();
+  const spellings = new Set<string>();
+  for (const row of entries) {
+    if (row.source !== target.source || row.column !== target.column) continue;
+    const identity = pathIdentity(row.path);
+    spellings.add(row.path);
+    const group = groups.get(identity);
+    if (group) {
+      group.rows.push(row);
+      if (group.status !== row.status) group.status = 'UNKNOWN';
+    } else {
+      groups.set(identity, { path: row.path, status: row.status, rows: [row] });
+    }
+  }
+  return { groups, spellings };
+}
+
+function pendingDetail({ path, rows }: { path: string; rows: PruningResult['entries'] }) {
+  const reasons = new Set<string>();
+  const lines = new Set<number>();
+  if (rows.some(row => row.status !== rows[0].status)) reasons.add('同一路径的判定有冲突，请核对原文。');
+  for (const row of rows) {
+    if (row.status === 'UNKNOWN' && typeof row.reason === 'string' && row.reason.trim()) reasons.add(row.reason.trim());
+    if (!Array.isArray(row.evidence)) continue;
+    for (const item of row.evidence) {
+      if (Number.isSafeInteger(item?.line) && item.line > 0) lines.add(item.line);
+    }
+  }
+  return { path, reason: [...reasons].join(' ') || '缺少判定依据，请核对原文。', lines: [...lines].sort((a, b) => a - b) };
+}
+
 function readResult(response: unknown, target: Target): Omit<RequiredResult, 'recall'> | null {
   const pruning = readPruning(response);
   if (!pruning) return null;
@@ -53,19 +86,18 @@ function readResult(response: unknown, target: Target): Omit<RequiredResult, 're
   const summary = pruning.targets.find(matches);
   if (!summary) return null;
 
-  const verdicts = new Map<string, string>();
-  for (const row of pruning.entries.filter(matches)) {
-    const previous = verdicts.get(row.path);
-    verdicts.set(row.path, previous && previous !== row.status ? 'UNKNOWN' : row.status);
-  }
+  const { groups, spellings } = groupPaths(pruning.entries, target);
+  const verdicts = [...groups.values()];
   const declared = typeof summary.candidate_count === 'number' && Number.isSafeInteger(summary.candidate_count)
     ? summary.candidate_count : 0;
-  const candidates = Math.max(declared, verdicts.size);
-  const checked = [...verdicts.values()].filter(status => status !== 'UNKNOWN').length;
+  // The API counts distinct spellings. Missing rows still count against coverage.
+  const candidates = groups.size + Math.max(0, declared - spellings.size);
+  const checked = verdicts.filter(row => row.status !== 'UNKNOWN').length;
   return {
     table: target.source,
     field: target.column,
-    required_subfields: [...verdicts].filter(([, status]) => status === 'KEEP').map(([path]) => path),
+    required_subfields: verdicts.filter(row => row.status === 'KEEP').map(row => row.path),
+    pending_subfields: verdicts.filter(row => row.status === 'UNKNOWN').map(pendingDetail),
     coverage: { checked, candidates, rate: candidates ? checked / candidates : null },
   };
 }
@@ -127,10 +159,8 @@ export default function RequiredSubfieldsPage() {
         let status: PathCheck['status'] = null;
         try {
           const direct = await analyzeSubfieldSql({ ...request, pruning_targets: [{ ...target, paths: [candidate] }] });
-          const row = readPruning(direct)?.entries.find(item =>
-            item.source === target.source && item.column === target.column && item.path === candidate
-          );
-          status = row?.status ?? null;
+          const { groups } = groupPaths(readPruning(direct)?.entries ?? [], target);
+          status = groups.get(pathIdentity(candidate))?.status ?? null;
         } catch {
           // A failed optional check does not erase the completed list.
         }
@@ -224,37 +254,49 @@ export default function RequiredSubfieldsPage() {
         </fieldset>
       </form>
 
-      <section className="required-fields__results" aria-labelledby="required-result-heading" aria-busy={busy} aria-live="polite">
-        <div className="required-fields__result-header">
-          <h2 id="required-result-heading">不可剪的亚字段</h2>
-          {result && <button type="button" className="required-fields__copy" onClick={copyResult}>
-            {copyStatus || '复制结果'}
-          </button>}
-        </div>
-        {result ? <>
-          <dl className="required-fields__metrics">
-            <div><dt>召回率</dt><dd>{result.recall ? percent.format(result.recall.rate) : '未评测'}</dd>
-              {result.recall && <dd className="required-fields__count">命中 / 标注：{result.recall.hits} / {result.recall.labels}</dd>}
-            </div>
-            <div><dt>判定覆盖率</dt><dd>{result.coverage.rate === null ? '—' : percent.format(result.coverage.rate)}</dd>
-              {result.coverage.candidates > 0 && <dd className="required-fields__count">
-                {result.coverage.checked} / {result.coverage.candidates}
-              </dd>}
-            </div>
-          </dl>
-          {result.path_check && <div className="required-fields__path-check">
-            <code>{result.path_check.path}</code>
-            <strong data-status={result.path_check.status ?? 'unavailable'}>
-              {result.path_check.status ? statuses[result.path_check.status] : '未取得结果'}
-            </strong>
-          </div>}
-          {result.required_subfields.length > 0 ? <ul className="required-fields__paths">
-            {result.required_subfields.map(path => <li key={path}>
-              {path === '$' ? '整个字段' : <code>{path}</code>}
+      <div className="required-fields__output" aria-busy={busy} aria-live="polite">
+        <section className="required-fields__results" aria-labelledby="required-result-heading">
+          <div className="required-fields__result-header">
+            <h2 id="required-result-heading">不可剪的亚字段</h2>
+            {result && <button type="button" className="required-fields__copy" onClick={copyResult}>
+              {copyStatus || '复制结果'}
+            </button>}
+          </div>
+          {result ? <>
+            <dl className="required-fields__metrics">
+              <div><dt>召回率</dt><dd>{result.recall ? percent.format(result.recall.rate) : '未评测'}</dd>
+                {result.recall && <dd className="required-fields__count">命中 / 标注：{result.recall.hits} / {result.recall.labels}</dd>}
+              </div>
+              <div><dt>判定覆盖率</dt><dd>{result.coverage.rate === null ? '—' : percent.format(result.coverage.rate)}</dd>
+                {result.coverage.candidates > 0 && <dd className="required-fields__count">
+                  {result.coverage.checked} / {result.coverage.candidates}
+                </dd>}
+              </div>
+            </dl>
+            {result.path_check && <div className="required-fields__path-check">
+              <code>{result.path_check.path}</code>
+              <strong data-status={result.path_check.status ?? 'unavailable'}>
+                {result.path_check.status ? statuses[result.path_check.status] : '未取得结果'}
+              </strong>
+            </div>}
+            {result.required_subfields.length > 0 ? <ul className="required-fields__paths">
+              {result.required_subfields.map(path => <li key={path}>
+                {path === '$' ? '整个字段' : <code>{path}</code>}
+              </li>)}
+            </ul> : <p className="required-fields__empty">未确认有不可剪的亚字段</p>}
+          </> : <p className="required-fields__empty">{busy ? '正在查询…' : '暂无结果'}</p>}
+        </section>
+        {result && result.pending_subfields.length > 0 && <details className="required-fields__pending">
+          <summary>待核对路径（{result.pending_subfields.length}）</summary>
+          <ul className="required-fields__paths">
+            {result.pending_subfields.map(({ path, reason, lines }) => <li key={path}>
+              <code>{path}</code>
+              {lines.length > 0 && <span>SQL 第 {lines.join('、')} 行</span>}
+              <p>{reason}</p>
             </li>)}
-          </ul> : <p className="required-fields__empty">未确认有不可剪的亚字段</p>}
-        </> : <p className="required-fields__empty">{busy ? '正在查询…' : '暂无结果'}</p>}
-      </section>
+          </ul>
+        </details>}
+      </div>
     </div>
   </div>;
 }

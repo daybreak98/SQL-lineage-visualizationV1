@@ -35,15 +35,16 @@ def analyze(path, monkeypatch, *, build="apache-hive:3.1.3", shadowed=False, dia
         assert (managed, sql_digest, dialect_name) == (run, digest, dialect)
         return decide(live)
 
-    monkeypatch.setattr(app.state, "subfield_function_authority",
-                        FunctionAuthority((approval,), ReceiptRegistry((receipt,)), (), current), raising=False)
+    authority = FunctionAuthority((approval,), ReceiptRegistry((receipt,)), (), current)
 
     async def managed_app(scope, receive, send):
         if scope["type"] == "http":
             scope.setdefault("state", {})["subfield_managed_function_run"] = run
         await app(scope, receive, send)
 
-    with TestClient(managed_app) as client:
+    # Each observation owns one binding, even when a test calls analyze repeatedly.
+    with monkeypatch.context() as observation, TestClient(managed_app) as client:
+        observation.setattr(app.state, "subfield_function_authority", authority, raising=False)
         response = client.post("/api/sql/subfield-lineage", json={
             "sql": sql, "dialect": dialect, "function_binding_receipt_id": "reader",
         })

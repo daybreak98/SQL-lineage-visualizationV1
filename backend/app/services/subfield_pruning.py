@@ -216,6 +216,7 @@ _GAP_FROM_EVIDENCE = {
     "unresolved_source_namespace": "SOURCE_BINDING_UNRESOLVED",
     "unqualified_source": "SOURCE_BINDING_UNRESOLVED",
     "unresolved_result_column": "SOURCE_BINDING_UNRESOLVED",
+    "unverified_table_column_order": "SOURCE_BINDING_UNRESOLVED",
     "source_not_bound_in_result": "SOURCE_BINDING_UNRESOLVED",
     "ambiguous_relation_scope": "SOURCE_BINDING_UNRESOLVED",
     "unbound_output_slot": "OUTPUT_SLOT_UNRESOLVED",
@@ -238,11 +239,29 @@ def _evidence_gap_codes(gaps, opaque):
     return sorted(codes) if codes else ["SQL_VALUE_DEPENDENCY_UNVERIFIED"]
 
 
+def _index_by_root_key(demands):
+    """Preserve evidence order. Mixed roots require the ordinary full scan."""
+    index = {}
+    for lane in ("reads", "gaps"):
+        for row in demands[lane]:
+            path = row["path"]
+            if not path or path[0][0] != "key":
+                return None
+            if path[0] not in index:
+                index[path[0]] = {"reads": [], "gaps": []}
+            index[path[0]][lane].append(row)
+    return index
+
+
 def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=_INCOMPLETE_REASON,
-                        has_unresolved_settings=False, udf_reads=()):
+                        has_unresolved_settings=False, udf_reads=(), root_index=None):
     candidate = decode_candidate(path)
     if candidate is None:
         return "UNKNOWN", "无法识别这条 JSON 路径，请使用具体的键名或数组下标。", [], ["INVALID_CANDIDATE_PATH"]
+    # Neither array shifts, reparsing nor Hive member projection can change
+    # two distinct named first steps. Keep all other demand metadata intact.
+    if root_index is not None and candidate[0][0] == "key":
+        demands = {**demands, **root_index.get(candidate[0], {"reads": (), "gaps": ()})}
     presence = [r for r in demands["reads"] if candidate and r.get("root_null_test")]
     reads = [r for r in demands["reads"] if _interferes(candidate, r["path"])
              and not (candidate and r.get("root_null_test"))]
@@ -280,6 +299,8 @@ def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=
             reason = (f"在原 SQL 第 {line} 行，{name} 的第 {argument} 个实参能追到这条 JSON 路径；"
                       "缺少同版本函数怎样使用该参数的说明，不能确认可剪。")
             return "UNKNOWN", reason, gaps, codes
+        if any(gap.get("reason") == "unverified_table_column_order" for gap in gaps):
+            return "UNKNOWN", "表别名按位置重命名了列，请核对同版本的物理列顺序和别名清单。", gaps, codes
         if any(gap.get("reason") == CONDITIONAL_VIEW_GAP for gap in gaps):
             return "UNKNOWN", "这条 SQL 可能沿用已有视图；不知道当时生效的视图定义，不能确认可剪。", gaps, codes
         if any(gap.get("reason") == TEMP_VIEW_REBIND_GAP for gap in gaps):
@@ -315,16 +336,35 @@ def _detail(record):
 _MAX_AUTO_PRUNING_PATHS = 5_000
 
 
-def _observed_reparse_carriers(reads):
-    for read in reads:
+def _array_prefix(path):
+    # The array is concrete, its matching positions are not.
+    for i, (kind, _) in enumerate(path):
+        if kind == "any_element":
+            return path[:i]
+    return None
+
+
+def _supplemental_tokens(demands):
+    # Preserve existing carriers and their priority at the automatic limit.
+    for read in demands["reads"]:
         path = read["path"]
         for index, part in enumerate(path):
-            if not index or part != JSON_REPARSE:
-                continue
-            prefix = path[:index]
-            spelling = render_path(prefix)
-            if spelling is not None and decode_candidate(spelling) == prefix:
-                yield spelling
+            if index and part == JSON_REPARSE:
+                yield path[:index]
+    for read in demands["reads"]:
+        if prefix := _array_prefix(read["path"]):
+            yield prefix
+    # Long SQL skips ordinary uses. Recover source-bound arguments, keeping
+    # them as gaps for the normal verdict logic, never as definite reads.
+    for gap in demands["gaps"]:
+        path = gap["path"]
+        if path not in demands["opaque_paths"]:
+            continue
+        # Restore the original input key and the exact leaf only. An opaque
+        # consumer cannot establish additional intermediate reparse carriers.
+        if JSON_REPARSE in path:
+            yield path[:path.index(JSON_REPARSE)]
+        yield path if (prefix := _array_prefix(path)) is None else prefix
 
 
 def _key_inventory(schemas, inventories, source, column):
@@ -417,8 +457,9 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
         candidates = list(dict.fromkeys(candidates))
         if not has_candidate_list and len(candidates) < _MAX_AUTO_PRUNING_PATHS:
             seen = set(candidates)
-            for path in _observed_reparse_carriers(demands["reads"]):
-                if path not in seen:
+            for tokens in _supplemental_tokens(demands):
+                path = render_path(tokens)
+                if path and path not in seen and decode_candidate(path) == tokens:
                     seen.add(path)
                     candidates.append(path)
                     if len(candidates) >= _MAX_AUTO_PRUNING_PATHS:
@@ -432,10 +473,11 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
         summaries.append({"source": source, "column": column, "candidate_count": len(candidates),
                           "inventory_complete": inventory_complete, "explicit_paths": explicit,
                           "decision_scope": scope, "note": note})
+        root_index = _index_by_root_key(demands) if len(candidates) > 1 else None
         for path in candidates:
             status, reason, evidence, gaps = _candidate_decision(
                 path, demands, complete, hive=hive, incomplete_reason=incomplete_reason,
-                has_unresolved_settings=bool(unresolved_settings), udf_reads=udf_reads,
+                has_unresolved_settings=bool(unresolved_settings), udf_reads=udf_reads, root_index=root_index,
             )
             requires_catalog = require_complete_key_inventory or not explicit
             if status == "PRUNE" and requires_catalog:
