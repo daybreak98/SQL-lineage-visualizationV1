@@ -118,8 +118,11 @@ def _overlaps_hive_member_projection(candidate, carrier, *, reparsed_first_kind=
         # After a wildcard and named projection Hive appends singleton
         # values and flattens list values. Its next output index can select
         # either a different physical index or an original scalar/object.
-        reindexed = (flattened and selector[0] == "index" and
-                     (physical[0] in {"key", "index"} or (wildcard_result_gap and physical == JSON_REPARSE)))
+        # A second wildcard also ranges over the projected list. A terminal
+        # selector can return a complete encoded value before any decoding.
+        encoded_value = (wildcard_result_gap or i + 1 == len(carrier)) and physical == JSON_REPARSE
+        reindexed = (flattened and selector[0] in {"index", "any_element"}
+                     and (physical[0] in {"key", "index"} or encoded_value))
         if not (implicit_member or reindexed):
             return False
         # Hive can project this member out of each object in an array,
@@ -160,10 +163,11 @@ def _overlaps_hive_projection(candidate, read):
     physical_end = next(candidate_boundaries, len(candidate))
     for carrier, next_kind in _reparse_segments(observed):
         physical = candidate[physical_start:physical_end]
-        # A wildcard gap kept the last selector segment but not the later
-        # reparse. A selected singleton can be the carrier at this boundary.
+        # Preserve a candidate decoder immediately after the final input.
+        # The selected singleton may itself be the string being decoded.
         terminal_gap = wildcard_result_gap and next_kind is None
-        projection_input = (*physical, JSON_REPARSE) if terminal_gap and physical_end < len(candidate) else physical
+        projection_input = ((*physical, JSON_REPARSE)
+                            if next_kind is None and physical_end < len(candidate) else physical)
         if _overlaps_hive_member_projection(projection_input, carrier, reparsed_first_kind=next_kind,
                                             wildcard_result_gap=terminal_gap):
             return True
@@ -341,6 +345,8 @@ def _array_prefix(path):
     # The array is concrete, its matching positions are not.
     for i, (kind, _) in enumerate(path):
         if kind == "any_element":
+            while i and path[i - 1] == JSON_REPARSE:
+                i -= 1
             return path[:i]
     return None
 
@@ -366,6 +372,20 @@ def _supplemental_tokens(demands):
         if JSON_REPARSE in path:
             yield path[:path.index(JSON_REPARSE)]
         yield path if (prefix := _array_prefix(path)) is None else prefix
+
+    # A partial literal or dynamic selector still identifies its concrete
+    # input. Restore only the known prefixes, preserving the original gap.
+    for gap in demands["gaps"]:
+        if gap.get("reason") not in {HIVE_LITERAL_GAP, SPARK_LITERAL_GAP, "dynamic_json_key"}:
+            continue
+        path = gap["path"]
+        for i, part in enumerate(path):
+            if i and part == JSON_REPARSE:
+                yield path[:i]
+        prefix = _array_prefix(path)
+        concrete = path if prefix is None else prefix
+        if concrete:
+            yield concrete
 
 
 def _key_inventory(schemas, inventories, source, column):

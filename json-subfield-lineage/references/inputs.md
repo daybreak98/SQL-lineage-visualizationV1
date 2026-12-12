@@ -69,7 +69,11 @@ python3 scripts/review.py --original-sql template.sql --sql compiled.sql \
 
 批量评估 Agent 合并结果时，从该任务的 assessment-request.json 复制请求并填写 claims。对 `etl/jobs/a.sql`，将文件放在 `claims/jobs/a.sql.json`，重跑相同批次时加 `--assessments-dir claims` 或 `--follow-ups-dir claims`。每个任务的 review_mode 标明实际用了哪些流程，汇总按正式逐键结论评分。
 
-## 0.6.4 状态与候选清单
+## 0.6.5 状态与候选清单
+
+- `sql_sha256` 绑定本次分析 SQL，`context_sha256` 绑定整次复核请求。每轮 `input_sha256` 另行绑定引擎实际接收的 SQL、方言、表、列、路径、表结构、宏和分析开关。按 `runs[].file` 找到对应的 JSON，再核对同名摘要。自动发现和点名复核的输入范围不同，两轮的摘要通常不同。
+- 逐键出现 `ENGINE_DECISION_CONFLICT` 时保留两轮结论并标为 UNKNOWN。诊断见 `baseline_status`、`baseline_run`、`baseline_index` 以及 `engine_status`、`run`、`index`。点名源表未在 SQL 中找到时看 `review_health` 和 `gaps`。
+- 补查已接收的键见 `supplement.accepted_keys`，这些键的金标取补查轮次的 `context_sha256`。计分中 FAILED 表示对应任务失败，UNVERIFIED_PRUNE 表示该轮降级且可剪结论缺少完整依据。两者均计入金标分母，未命中项保存在 `misses`。
 
 - `preflight_health` 仅描述输入预检。`engine_health` 汇总各轮执行。`review_health` 描述本轮请求的交付状态。整段预检失败但所有请求均由局部核验恢复时，交付可为 OK，并附 `local_recovery=true`。任一运行的 `errors` 非空时，脚本以 2 退出并保留可读的报告。预检阻断仍为 3。语义 UNKNOWN 单独计数。
 - `known_keys.json` 是首轮清单，回放时沿用原候选和 `summary.json` 中的 `candidate_ref`。`effective_keys.json` 收录本次全部任务实际发现的键。补查输入和输出保存在 `task-####-delta.json` 与 `task-####-supplement/`。`coverage.json` 按键标明各任务的判断及 MISSING。已提交任务中任一条确定 KEEP 优先，逐任务均明确排除且对应轮次健康才汇总 PRUNE。任务范围仍由调用者核实。

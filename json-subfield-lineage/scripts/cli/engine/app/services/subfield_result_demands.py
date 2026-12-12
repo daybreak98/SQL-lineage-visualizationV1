@@ -289,6 +289,20 @@ def _output_slots(query):
                               index if known_slots else None)
 
 
+def _control_slots(control):
+    """Only bare sort/group keys can denote output positions, never operands."""
+    if isinstance(control, (exp.Group, exp.GroupingSets, exp.Rollup, exp.Cube, exp.Tuple)):
+        for item in control.iter_expressions():
+            value = plain(item)
+            if isinstance(value, (exp.GroupingSets, exp.Rollup, exp.Cube, exp.Tuple)):
+                yield from _control_slots(value)
+            else:
+                yield value
+    else:
+        for item in control.expressions:
+            yield plain(item.this if isinstance(item, exp.Ordered) else item)
+
+
 def _result_scopes(root):
     scopes = list(root.traverse())
     # Use the same branch traversal as upstream, without depending on a
@@ -1281,6 +1295,12 @@ class _Walker:
                     self.note((), relation, "unqualified_source", True)
                 # Modeled dynamic inputs only contribute a gap if an actual
                 # value or row control is traced to them via relation().
+        for _, node, source in self.row_inputs[id(scope)].values():
+            # PIVOT implicitly groups the remaining inputs. UNPIVOT can
+            # drop null rows. Their output names do not identify input slots.
+            if pivots := node.args.get("pivots"):
+                self.relation(self._reference_source(node, source), None, (), "gap",
+                              pivots[0], "unsupported_pivot")
         for branch in self.branches(scope):
             self.rows(branch, mode)
         if isinstance(query, exp.Select):
@@ -1334,8 +1354,7 @@ class _Walker:
                         # identifier interpretation may bind or expand ALL.
                         self._spark_order_all(scope, possible, "gap", evidence=sort.this)
                         continue
-                for ordered in item.expressions if clause in {"group", "order", "sort"} else []:
-                    value = ordered.this if isinstance(ordered, exp.Ordered) else ordered
+                for value in _control_slots(item) if clause in {"group", "order", "sort"} else ():
                     if isinstance(value, exp.Literal) and value.is_int and int(value.this) > 0:
                         self.select(scope, int(value.this) - 1, mode=mode, reason=reason)
                     elif isinstance(query, exp.SetOperation):
@@ -1361,6 +1380,10 @@ class _Walker:
             for key in join.args.get("using") or []:
                 for relation in visible.values():
                     self.relation(relation, _name(key.name), (), mode, key, "join_control")
+            # A pivot after the ON clause belongs to the joined result.
+            if pivots := join.args.get("pivots"):
+                for relation in visible.values():
+                    self.relation(relation, None, (), "gap", pivots[0], "unsupported_pivot")
             if str(join.args.get("method") or "").upper() == "NATURAL":
                 for relation in visible.values():
                     self.relation(relation, None, (), "gap", join, "unsupported_natural_join")

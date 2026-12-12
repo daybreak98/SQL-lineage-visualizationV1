@@ -26,6 +26,7 @@ REASONS = {
     "user_udf_field_usage": "按函数读键声明保留",
 }
 GAPS = {
+    "ENGINE_DECISION_CONFLICT": "对照 observed.json 和 explicit-001.json 中同一键的原始结论和读取位置",
     "CONSUMER_COVERAGE_INCOMPLETE": "核对未覆盖的消费者或冲突依据，见 comparison.json 的 consumer_gaps",
     "WHOLE_UDF_UNRESOLVED": "补充同版本函数对该实参的处理",
     "SQL_VALUE_DEPENDENCY_UNVERIFIED": "核对提取值如何传到最终输出或控制条件",

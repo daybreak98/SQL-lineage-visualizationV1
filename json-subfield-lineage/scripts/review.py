@@ -291,6 +291,8 @@ def build(a, base):
     if unbound:
         gaps.append("部分取键表达式的源列待核对，见 scan.json")
     source_present = a.table.casefold() in {rel.casefold() for rel in audit["tables"]}
+    if not source_present:
+        gaps.append("未确认目标源表在分析 SQL 中被读取，请核对库表名、视图及任务版本")
     whole_reads = {f["column"].casefold() for f in facts["facts"]
                    if f["kind"] in ("whole_output", "whole_with_default", "whole_usage")}
     keep_checks = {(r["column"].casefold(), r["path"]) for r in checks_log
@@ -306,6 +308,9 @@ def build(a, base):
         if initial in ("KEEP","PRUNE") and structural_template:
             local.append("存在可能改变取键或 SQL 结构的模板")
         if initial=="PRUNE":
+            if any(r.get("unverified_scope") or (r["errors"] and r["engine_health"]=="FAIL")
+                   or col in r.get("failed_columns", ()) for r in runs):
+                local.append("该列的发现或复核未完整执行，待恢复后再判断剪枝")
             if (col.casefold(), path) in keep_checks:
                 local.append("当前任务同一键有独立保留依据，请对照 checks.json 核对冲突")
             if col.casefold() in whole_reads:
@@ -348,10 +353,24 @@ def build(a, base):
             checks[key[0]].append(key[1])
     diff["explicit_checks"]=dict(checks)
     save(base/"difference-plan.json",diff)
+    conflicts = {}
     if checks:
         save(base/"explicit-paths.json",dict(checks))
         label="explicit-001"
         updated=invoke(label,["--path-map","explicit-paths.json"])
+        # In engine-only mode there are no comparison rows. Preserve the
+        # first witness before replacing it with the explicit result.
+        for col, item in updated.items():
+            for row in item["entries"]:
+                key = col, row["path"]
+                old = observations.get(key)
+                if old and {old[0]["status"], row["status"]} == {"KEEP", "PRUNE"}:
+                    conflicts[key] = old
+        if conflicts:
+            message = f"自动发现与显式复核有 {len(conflicts)} 项保留和剪枝结论冲突，见逐键记录"
+            gaps.append(message)
+            runs[-1]["errors"].append(message)
+            runs[-1]["engine_health"]="PARTIAL"
         # An explicit request must refer to this rerun, even when the rerun fails.
         for column, paths in checks.items():
             for path in paths:
@@ -375,6 +394,11 @@ def build(a, base):
         entry["evidence"]=[dict(e,original_line=original_line(e.get("line"))) for e in entry["evidence"]]
         if path in checked.get(col, ()):
             entry["attempted_run"]="explicit-001.json"
+        if (col,path) in conflicts:
+            baseline, file, ref = conflicts[(col,path)]
+            entry.update(status="UNKNOWN", reason="自动发现与显式复核给出相反结论",
+                         baseline_status=baseline["status"], baseline_run=file, baseline_index=ref)
+            entry["gaps"].append("ENGINE_DECISION_CONFLICT")
         entry["allow_agent_review"]=bool(source_present and not structural_template and not hard and raw
                                          and (col in bound or (col,path) in supplied))
         entries.append(entry)
@@ -418,7 +442,7 @@ def build(a, base):
         if p.get("source") and p.get("column") and p.get("path"):
             table_sites[p["source"]].add((p["statement"],p["start"],p["slot"]))
     engine_health, review_health, recovered = review_status(
-        intake, runs, entries, bool(hard or skipped_carriers or (not origins and runs[0]["returncode"]==2)))
+        intake, runs, entries, bool(hard or skipped_carriers or not source_present or (not origins and runs[0]["returncode"]==2)))
     review={"other_table_reads":{name:len(sites) for name,sites in sorted(table_sites.items())
                                  if name.casefold()!=a.table.casefold()},
             "native_column_evidence":column_evidence,"extra_carriers_omitted":skipped_carriers,"table":a.table,"dialect":a.dialect,"source_ref":intake["source_ref"],"sql_sha256":effective_hash,

@@ -1,5 +1,6 @@
 """Offline batch regressions. Run with python tests/test_batch_coverage.py."""
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -76,6 +77,50 @@ class BatchCoverage(unittest.TestCase):
         self.assertEqual(records["$.b"]["status"], "KEEP")
         self.assertEqual(records["$.b"]["tasks"], {"PRUNE":["a.sql","c.sql"], "KEEP":["b.sql"]})
         self.assertIn("b.sql", records["$.actual"]["tasks"]["KEEP"])
+        # A context digest identifies the exact review, including its candidate set.
+        task = summary["tasks"][2]
+        for context, expected in ((task["context_sha256"], "VERSION_MISMATCH"),
+                                  (supplemental["context_sha256"], "PRUNE")):
+            gold = dict(sql="c.sql",column="j",path="$.b",status="PRUNE",context_sha256=context)
+            result = batch.score([gold], {("c.sql","j","$.b"):"PRUNE"}, instances={"c.sql":task})
+            self.assertEqual(result["classes"]["PRUNE"]["outcomes"], {expected:1})
+
+    def test_wrong_task_or_broken_evidence_never_grants_prune(self):
+        (self.jobs / "a.sql").write_text("SELECT get_json_object(t.j,'$.a') FROM db.t t", encoding="utf-8")
+        batch.save(self.root / "seed", {"j":["$.b"]})
+        self.args.extend(["--candidates", str(self.root / "seed"), "--candidate-ref", "test"])
+        original = self.run_batch("original")
+        self.assertEqual(batch.read_json(original/"summary.json")["coverage_counts"]["PRUNE"], 1)
+        for problem in ("identity", "original", "engine", "keep", "input", "index", "health"):
+            def broken(cmd, **kwargs):
+                task = Path(cmd[cmd.index("--out-dir") + 1])
+                shutil.copytree(original / "task-0001", task)
+                data = batch.read_json(task / "agent-review.json")
+                status = "KEEP" if problem == "keep" else "PRUNE"
+                entry = next(e for e in data["entries"] if e["status"] == status)
+                if problem == "identity":
+                    data.update(table="db.other", source_ref="other.sql")
+                elif problem == "original":
+                    (task / "original.sql").write_text("SELECT t.j FROM db.t t", encoding="utf-8")
+                elif problem in ("engine","input","keep"):
+                    evidence = batch.read_json(task / entry["run"])
+                    if problem == "input":
+                        evidence["input_sha256"] = "0"*64
+                    else:
+                        evidence["columns"]["j"]["entries"][entry["index"]]["status"] = "UNKNOWN"
+                    batch.save(task / entry["run"], evidence)
+                elif problem == "index":
+                    entry["index"] = 999999
+                else:
+                    data["review_health"] = []
+                batch.save(task / "agent-review.json", data)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            out = self.root / ("fault-" + problem)
+            command = ["batch_check.py", *self.args, "--out-dir", str(out)]
+            with self.subTest(problem=problem), patch.object(sys,"argv",command), patch.object(batch.subprocess,"run",broken):
+                self.assertEqual(batch.main(), 2)
+                self.assertEqual(batch.read_json(out / "summary.json")["delivery_counts"], {"FAIL":1})
+                self.assertEqual(batch.read_json(out / "coverage.json")["keys"][0]["status"], "UNKNOWN")
 
     def test_partial_success_missing_and_corrupt_reports_are_counted(self):
         # A zero process status must not conceal incomplete or missing results.
@@ -133,6 +178,17 @@ class BatchCoverage(unittest.TestCase):
         self.assertEqual(row["unverified_prunes"], {"j":["$.new"]})
         self.assertEqual({item["path"]:item["status"] for item in reduced},
                          {"$.baseline":"PRUNE", "$.new":"UNKNOWN"})
+        gold = [dict(sql="t.sql",column=c,path=p,status="PRUNE") for c,p in expected]
+        metrics = batch.score(gold,result,instances={"t.sql":row})["classes"]["PRUNE"]
+        self.assertEqual(metrics["outcomes"], {"PRUNE":1,"UNVERIFIED_PRUNE":1})
+        self.assertEqual(metrics["recall"], 0.5)
+
+    def test_failed_run_cannot_score_correct_decisions(self):
+        task = {"review_health":"FAIL"}
+        gold = [dict(sql="a.sql",column="j",path="$.b",status="PRUNE")]
+        metrics = batch.score(gold,{("a.sql","j","$.b"):"PRUNE"},instances={"a.sql":task})
+        self.assertEqual(metrics["classes"]["PRUNE"]["outcomes"], {"FAILED":1})
+        self.assertEqual(metrics["classes"]["PRUNE"]["recall"], 0.0)
 
     def test_parameterized_gold_is_instance_specific(self):
         gold = {"sql":"a.sql", "column":"j", "path":"$.x", "sha256":"same-template", "status":"KEEP"}

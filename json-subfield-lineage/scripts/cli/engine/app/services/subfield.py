@@ -156,6 +156,14 @@ def literal_text_map_key(node):
     return key.this
 
 
+def has_generator_alias(projections, name):
+    """The names in AS (a, b) are not exposed by projection.alias_or_name."""
+    folded = name.casefold()
+    return any(isinstance(item, exp.Aliases) and any(alias.name.casefold() == folded
+                                                    for alias in item.expressions)
+               for item in projections)
+
+
 def only_projection_args(node, allowed):
     # SQLGlot materializes absent arguments as None and some empty lists.
     return all(name in allowed or value is None or value == []
@@ -1269,6 +1277,13 @@ class Analysis:
             return self.expand_macro(node, scope, outputs, role, clause, record)
         if isinstance(node, exp.Column):
             if id(node) in self.group_alias_gaps:
+                return Value(kind="UNKNOWN")
+            if (clause == "ORDER_BY" and not node.table and isinstance(scope.expression, exp.Select)
+                    and node.find_ancestor(exp.Select) is scope.expression
+                    and has_generator_alias(scope.expression.selects, node.name)):
+                # Keep independent sort keys and qualified physical references.
+                # The result-demand pass follows the generator's slot by ordinal.
+                self.unknown("POSSIBLE_OUTPUT_ALIAS", node, clause)
                 return Value(kind="UNKNOWN")
             if node.is_star:
                 self.unknown("UNEXPANDED_STAR", node, clause)

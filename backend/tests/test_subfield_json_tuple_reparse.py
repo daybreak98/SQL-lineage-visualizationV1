@@ -3,6 +3,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.services.subfield import analyze_subfields
 
 
 _QUERY = ("SELECT get_json_object(g.city_json, '$.province')\n"
@@ -47,3 +48,13 @@ def test_union_with_an_unproven_common_type_cannot_prove_a_text_reparse():
            "SELECT get_json_object(v.c, '$.province') FROM v")
     observed = "$.city::json.province"
     assert entries(sql, "spark", [observed])[observed]["status"] == "UNKNOWN"
+
+
+def test_generator_sort_alias_is_not_a_physical_input():
+    sql = ("SELECT json_tuple(e.payload,'city','country') AS (id, region) FROM db.events e "
+           "WHERE get_json_object(id,'$.filter')='Y' "
+           "ORDER BY get_json_object(id,'$.province'), get_json_object(e.id,'$.physical')")
+    facts = analyze_subfields(sql, "spark")
+    assert [u["path"] for u in facts["uses"] if u.get("column") == "id"] == ["$.filter", "$.physical"]
+    assert any(item["code"] == "POSSIBLE_OUTPUT_ALIAS" for item in facts["unknowns"])
+    assert entries(sql, "spark")["$.city::json.province"]["status"] == "KEEP"

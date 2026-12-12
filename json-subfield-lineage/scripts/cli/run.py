@@ -23,7 +23,6 @@
 """
 from __future__ import annotations
 
-import argparse
 from hashlib import sha256
 import json
 import os
@@ -39,6 +38,7 @@ import logging  # noqa: E402
 
 import sqlglot  # noqa: E402
 from ingest_audit import clean_for_review  # noqa: E402
+from engine_request import load_request
 from release_info import SQLGLOT_VERSION, VERSION
 
 # sqlglot 会对 Hive 不支持的写法打 warning；那不影晌结果，默认压掉
@@ -249,51 +249,10 @@ def resolve_paths(values, column):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="亚字段血缘独立分析器（零服务依赖）")
-    ap.add_argument("--sql")
-    ap.add_argument("--stdin", action="store_true")
-    ap.add_argument("--table", required=True)
-    ap.add_argument("--column", action="append", default=[])
-    ap.add_argument("--path", action="append", default=[])
-    ap.add_argument("--path-map", help="按列一次评审多组显式候选的 JSON 文件")
-    ap.add_argument("--all-keys", action="store_true")
-    ap.add_argument("--dialect", default="hive", choices=["hive", "spark"])
-    ap.add_argument("--no-ingest", action="store_true")
-    ap.add_argument("--schema")
-    ap.add_argument("--require-complete-inventory", action="store_true",
-                    help="没有完整键目录时直接判为不确定（不做部分结论）")
-    ap.add_argument("--udf-sql")
-    ap.add_argument("--out")
-    ap.add_argument("--quiet", action="store_true")
-    a = ap.parse_args(argv)
-    if a.path_map:
-        if a.path or a.column:
-            ap.error("--path-map 使用文件内逐列范围，请单独提供")
-        with open(a.path_map, encoding="utf-8") as stream:
-            a.path_map = json.load(stream)
-        if (not isinstance(a.path_map, dict) or not a.path_map
-                or any(not col or not isinstance(paths, list) or not paths
-                       or any(not isinstance(p, str) or not p.startswith("$") for p in paths)
-                       for col,paths in a.path_map.items())):
-            ap.error("--path-map 应为非空的 {列名: [路径,...]}")
-        a.column = list(a.path_map)
-
     if sqlglot.__version__ != SUPPORTED_SQLGLOT:
         sys.exit(f"sqlglot 版本不符：需要 {SUPPORTED_SQLGLOT}，实际 {sqlglot.__version__}")
 
-    if a.stdin:
-        raw = sys.stdin.read()
-    elif a.sql:
-        try:
-            raw = open(a.sql, encoding="utf-8", newline="").read()
-        except OSError as exc:
-            sys.exit(f"读不到 SQL 文件：{a.sql}（{exc.strerror}）")
-        except UnicodeError as exc:
-            sys.exit(f"SQL 文件无法按 UTF-8 解码：{a.sql}（{exc}）")
-    else:
-        sys.exit("需要 --sql 或 --stdin")
-
-    schemas = json.load(open(a.schema, encoding="utf-8")) if a.schema else None
+    a, raw, schemas, udf_sql, input_digest = load_request(argv)
     # 键目录：{表: {列: [路径...]}}，来自 --schema 里每个表的 json_paths
     inventories = {}
     if schemas:
@@ -303,11 +262,10 @@ def main(argv=None):
             paths = spec.get("json_paths")
             if isinstance(paths, dict):
                 inventories[rel] = {k: v for k, v in paths.items() if isinstance(v, list)}
-    udf_sql = open(a.udf_sql, encoding="utf-8").read() if a.udf_sql else None
 
     inspection=clean_for_review(raw,a.dialect,decode_container=not a.no_ingest,udf_sql=udf_sql)
     tasks=inspection["task_ranges"]
-    report={"tool":"subfield-lineage-cli","package_version":VERSION,
+    report={"tool":"subfield-lineage-cli","package_version":VERSION,"input_sha256":input_digest,
             "sqlglot":sqlglot.__version__,"dialect":a.dialect,"table":a.table,
             "blocks":len(tasks),"ingest":inspection["strategies"],"columns":{},
             "notes":list(inspection["notes"]),"engine_health":inspection["engine_health"],

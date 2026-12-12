@@ -78,20 +78,25 @@ def column_facts(sql, dialect, table, schemas=None, *, analysis=None, trees=None
     def append_native():
         classified = {(row["column"], row["line"]) for row in facts
                       if row["kind"] in ("whole_output", "whole_with_default")}
-        recorded = {(row["column"], row["line"], row["kind"]) for row in facts}
+        local = {(row["column"], row["line"], row["kind"]) for row in facts}
+        recorded = set()
         for column, items in native.items():
             for item in items:
                 kind, line = _NATIVE_KINDS.get(item.get("kind")), item.get("line")
-                if kind is None or (column, line, kind) in recorded:
+                identity = (column, line, kind, item.get("reason"))
+                if kind is None or (column, line, kind) in local or identity in recorded:
                     continue
                 if kind in ("whole_usage", "whole_output") and item["status"] != "KEEP":
                     continue
-                if kind in ("whole_usage", "whole_output") and (column, line) in classified:
+                # A single line can also filter and sort on the projected
+                # column. Only the projection itself duplicates a local fact.
+                if (kind in ("whole_usage", "whole_output") and item.get("reason") == "final_projection"
+                        and (column, line) in classified):
                     continue
                 snippet = lines[line - 1].strip() if isinstance(line, int) and 0 < line <= len(lines) else None
                 facts.append({"source": table, "column": column, "kind": kind, "line": line,
                               "sql": snippet, "reason": item["reason"], "evidence_from": "observed.json"})
-                recorded.add((column, line, kind))
+                recorded.add(identity)
 
     for argument in analysis.get("opaque_call_arguments", []):
         source = argument.get("source") or {}

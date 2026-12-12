@@ -89,6 +89,92 @@ class ReviewIntegrity(unittest.TestCase):
                 self.assertEqual(data["entries"][0]["status"], "UNKNOWN")
                 self.assertTrue(data["runs"][-1]["errors"])
 
+    def test_run_identity_uses_input_contents_and_preserves_sql_line_endings(self):
+        from engine_request import load_request
+        flags = ["--sql", "task.sql", "--table", "db.t", "--column", "j",
+                 "--schema", "schema.json", "--udf-sql", "macro.sql"]
+        def identity(*extra):
+            return load_request([*flags, *extra], self.base)[4]
+        (self.base/"macro.sql").write_text("CREATE TEMPORARY MACRO f(x STRING) x", encoding="utf-8")
+        review.save(self.base/"schema.json", {"db.t":{"columns":["id","j"]}})
+        self.src.write_bytes(b"SELECT f(j)\nFROM db.t")
+        first = identity()
+        self.assertEqual(first, identity("--out", "b.json", "--quiet"))
+        self.src.write_bytes(b"SELECT f(j)\r\nFROM db.t")
+        second = identity()
+        review.save(self.base/"schema.json", {"db.t":{"columns":["j","id"]}})
+        third = identity()
+        (self.base/"macro.sql").write_text("CREATE TEMPORARY MACRO f(x STRING) upper(x)", encoding="utf-8")
+        self.assertEqual(len({first, second, third, identity(), identity("--all-keys")}), 5)
+
+    def test_partial_run_without_localized_error_cannot_support_absence(self):
+        execute = subprocess.run
+        for filename in ("observed.json", "explicit-001.json"):
+            def partial(cmd, **kwargs):
+                proc = execute(cmd, **kwargs)
+                if filename in cmd:
+                    path = kwargs["cwd"]/filename
+                    report = review.read_json(path)
+                    report["engine_health"] = "PARTIAL"
+                    review.save(path, report)
+                return proc
+            with patch.object(subprocess, "run", partial):
+                self.assertEqual(self.build(filename, "--engine-only"), 2)
+            report = review.read_json(self.base/filename/"agent-review.json")
+            entry, = report["entries"]
+            self.assertEqual((entry["engine_status"], entry["status"]), ("PRUNE", "UNKNOWN"))
+
+    def test_same_table_different_sql_scope_or_opposite_decision(self):
+        self.src.write_text("SELECT get_json_object(t.j,'$.dead') FROM db.t t", encoding="utf-8")
+        execute = subprocess.run
+        for kind in ("sql", "scope", "bad_evidence", "conflict", "summary", "out_of_scope"):
+            with self.subTest(kind=kind):
+                def inject(cmd, **kwargs):
+                    if "explicit-001.json" not in cmd:
+                        return execute(cmd, **kwargs)
+                    directory = kwargs["cwd"]
+                    cmd = cmd.copy()
+                    if kind == "sql":
+                        (directory/"other.sql").write_text("SELECT t.id FROM db.t t", encoding="utf-8")
+                        cmd[cmd.index("--sql")+1] = "other.sql"
+                    if kind == "scope":
+                        cmd.append("--all-keys")
+                    proc = execute(cmd, **kwargs)
+                    path = directory/"explicit-001.json"
+                    result = review.read_json(path)
+                    col = result["columns"]["j"]
+                    if kind == "bad_evidence":
+                        col["entries"][0]["evidence"] = [None]
+                    if kind == "out_of_scope":
+                        col["entries"].append(dict(col["entries"][0], path="$.other"))
+                        col["keep"].append("$.other")
+                        col["candidate_count"] += 1
+                    if kind in ("summary", "conflict"):
+                        col["entries"][0].update(status="PRUNE", evidence=[])
+                        if kind == "conflict":
+                            col.update(keep=[], prune=["$.dead"])
+                    review.save(path, result)
+                    return proc
+                with patch.object(subprocess, "run", inject):
+                    self.assertEqual(self.build(kind, "--engine-only"), 2)
+                data = review.read_json(self.base / kind / "agent-review.json")
+                self.assertNotEqual(data["review_health"], "OK")
+                entry, = data["entries"]
+                self.assertEqual((entry["path"], entry["status"]), ("$.dead", "UNKNOWN"))
+                if kind == "conflict":
+                    self.assertEqual(entry["baseline_status"], "KEEP")
+                    self.assertIn("ENGINE_DECISION_CONFLICT", entry["gaps"])
+                if kind in ("sql", "scope"):
+                    self.assertIn("不匹配", data["runs"][-1]["errors"][0])
+
+    def test_absent_requested_table_is_incomplete_even_with_named_column(self):
+        self.args = self.args[:-2]
+        self.args[self.args.index("--table")+1] = "db.missing"
+        self.build("absent", "--engine-only")
+        data = review.read_json(self.base/"absent/agent-review.json")
+        self.assertEqual(data["review_health"], "PARTIAL")
+        self.assertTrue(any("目标源表" in g for g in data["gaps"]))
+
     def test_current_keep_check_stops_engine_prune_without_trusting_stale_checks(self):
         self.build("first", "--prepare-only")
         context = review.read_json(self.base / "first/assessment-request.json")["context_sha256"]

@@ -3,8 +3,8 @@ name: json-subfield-lineage
 description: 分析 Hive 或 Spark ETL 的 JSON 亚字段血缘和可裁剪性。适用于 SQL、归档文件、任务号或表名，涵盖取键位置、整列透传、动态键、正则 KV 和漏检复核。Agent 独立发现候选，调用随包引擎、模块或 SQLGlot 局部取证，按证据给每个路径一个结论。
 allowed-tools: read_file,write_file,edit_file,glob_search,grep_search,shell,ToolSearch,getHiveTableMetaTool,getHiveProductTaskTool,getIdpTaskConfigInfo,getHiveTableSampleDataTool,entityDetail,getHiveLineageTreeTool,read_skill,recallKnowledge,kb_cli,upsertPlan,updatePlanTodo
 metadata:
-  version: "0.6.4"
-  engine_package: "0.6.4"
+  version: "0.6.5"
+  engine_package: "0.6.5"
   cli_release: "2026-12-13"
   sqlglot: "30.31.0"
 ---
@@ -13,11 +13,12 @@ metadata:
 
 逐键判断删除该路径是否可能改变指定任务的输出值或入选的行。先限定任务版本、真实源表列和保护产出。正文按源表列和评审范围逐键列示。Agent 和引擎分别发现候选，取并集。有分歧时，只复核可能改变结论的那一段。证据支持哪一方就采用哪一方。全程只读生产代码、元数据和已获准的数据。
 
-### v0.6.4 复核时先看这四项
+### v0.6.5 复核时先看这五项
 
 - 升级后重新 prepare。候选的内容和来源、实例、表结构、包版本都参与本次请求指纹。旧的报告保留作对照。
 - `basis=all_consumers` 的排除依据逐个绑定消费位置。不同函数各写一条可回查的证据。同一片段重复时用 `start`，同一调用中相同源列有多个实参时用 `consumer_start` 区分参数在 analysis.sql 中从零起算的字符偏移。看 `consumer_gaps` 补齐指向的调用或透传位置，或按同版函数做完整表达式复核。保留原有 KEEP 和整列依赖的冲突提示。
 - 读取 `review_health`、`runs[].errors` 和缺项清单。预检、实际执行、交付状态分开记录。退出 2 时先定位失败的列与路径。已核实的 KEEP 继续使用，受影响的 PRUNE 暂留待核。显式查询失败优先恢复实际输入和执行环境。
+- 逐轮核对 `input_sha256`。首轮、点名复核和局部复核各有自己的输入范围，分别与对应引擎文件对照。碰到 `ENGINE_DECISION_CONFLICT`，按 `baseline_run`、`baseline_index` 与 `run`、`index` 查同一个键的两份证据。局部 SQL 要保留外层消费和排序、限行条件，`context_only` 仅用于有出处的独立导出标记。
 - 批量评审保留 `known_keys.json`。用 `effective_keys.json` 和 `coverage.json` 检查补查覆盖情况。结果限本批提交的任务，先同真实下游清单核对。采用参数回放的金标要绑定实例，详见 references/inputs.md。
 
 ## 1. 先定范围，准备单任务 SQL
@@ -31,7 +32,7 @@ metadata:
 
 ## 2. 双方各自发现，分歧和待确认项进入复核
 
-解压配套工程包，进入含 `scripts/review.py` 的目录（v0.6.4 为 `json-subfield-lineage/`）。下文的 `scripts/`、`references/` 都相对此目录。使用 Python 3.9+，单任务和批跑均可用新目录或预建空目录。复跑已有结果时换目录，并沿用原 `--source-ref`。单任务直接运行 `scripts/review.py` 默认只准备输入；加 `--engine-only` 可查看引擎诊断。
+解压配套工程包，进入含 `scripts/review.py` 的目录（v0.6.5 为 `json-subfield-lineage/`）。下文的 `scripts/`、`references/` 都相对此目录。使用 Python 3.9+，单任务和批跑均可用新目录或预建空目录。复跑已有结果时换目录，并沿用原 `--source-ref`。单任务直接运行 `scripts/review.py` 默认只准备输入；加 `--engine-only` 可查看引擎诊断。
 
 ```bash
 python3 scripts/review.py --prepare-only --sql task.sql --dialect hive --table db.events \
@@ -146,7 +147,7 @@ print(matches)
 
 ## 5. 分歧裁决和一份报告
 
-- **先核实是否同一项。** v0.6.4 按 `column/path` 文本比对。在 Agent 终稿中，仅当两种写法指向同一次读取（同源列、作用域、原文位置和操作链），或经独立材料证实表示同一逻辑键时，才合为一行，附双方原名、读点和通道。源表不同、键名大小写不同、二次解码与直接嵌套、切分段位与数组下标分别保留。若要跨表示认定同一物理成员，核实该版本实际输入为原生对象；编码字符串保留解码边界。已证实同键时，一处真实可达消费即可 KEEP；PRUNE 要覆盖其余所有读点。
+- **先核实是否同一项。** v0.6.5 按 `column/path` 文本比对。在 Agent 终稿中，仅当两种写法指向同一次读取（同源列、作用域、原文位置和操作链），或经独立材料证实表示同一逻辑键时，才合为一行，附双方原名、读点和通道。源表不同、键名大小写不同、二次解码与直接嵌套、切分段位与数组下标分别保留。若要跨表示认定同一物理成员，核实该版本实际输入为原生对象；编码字符串保留解码边界。已证实同键时，一处真实可达消费即可 KEEP；PRUNE 要覆盖其余所有读点。
 
 - **KEEP（本范围不可裁剪）** 需一条可达的同源证据，表明该键可能改变受保护的输出值、行集、分组、顺序或窗口结果。原值作为受保护输出也满足。用 `basis=output_or_control`，写明输出槽或控制条件。反证该判断须驳倒它的实质依据，例如命中其他表列、仅属未引用 CTE 或不可达分支。一个仍然有效的使用点足以保留。若引擎的 KEEP 依据是“路径可能重叠”，报告保留该理由，并区分已定位的精确读点。
 - **PRUNE（本范围可裁剪）** 沿目标列的全部相关消费者和受保护产出核对，包括整值透传及决定行集的条件。若均与该键无关，用 `basis=all_consumers`，注明覆盖的写入、分支及所查材料。一个真实可达的反例就改判 KEEP。目录缺这条键、片段里搜不到、引擎两次零命中，均只作为排查线索。

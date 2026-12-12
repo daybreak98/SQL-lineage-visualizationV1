@@ -155,6 +155,44 @@ class TestConsumerProof(unittest.TestCase):
         rows = self.review(sql, [claim("$.b", exclusion("f(t.j)", probe_sql=probe))])
         self.assertEqual(rows["$.b"]["final_status"], "UNKNOWN", rows["$.b"])
 
+    def test_export_labels_cannot_hide_order_by(self):
+        body = "SELECT get_json_object(t.j,'$.a') FROM db.t t"
+        clause = "ORDER BY j LIMIT 2"
+        sql = "@export@\n"+body+"\n"+clause
+        marker = dict(line=1, snippet="@export@", context_only=True, source="format/v1")
+        tokens = [dict(marker, line=3, snippet=token) for token in clause.split()]
+        rows = self.review(sql, [
+            claim("$.partial", exclusion(body, 2, probe_sql=True), marker, *tokens),
+            claim("$.full", exclusion(body+"\n"+clause, 2, probe_sql=True), marker),
+        ], blocked=True)
+        self.assertEqual(rows["$.partial"]["final_status"], "UNKNOWN", rows["$.partial"])
+        self.assertEqual(rows["$.full"]["final_status"], "KEEP", rows["$.full"])
+        inline = self.review("@export@ "+body, [claim("$.inline", exclusion(body, probe_sql=True), marker)],
+                             blocked=True)
+        self.assertEqual(inline["$.inline"]["final_status"], "PRUNE", inline["$.inline"])
+
+    def test_inner_text_probe_preserves_outer_consumption(self):
+        body = "SELECT get_json_object(t.j,'$.a') AS a FROM db.t t"
+        sql = "@export@\nWITH dead AS ("+body+") SELECT t.id FROM db.t t"
+        marker = dict(line=1, snippet="@export@", context_only=True, source="format/v1")
+        item = dict(exclusion("get_json_object(t.j,'$.a')", 2, probe_sql=body), basis="output_or_control")
+        rows = self.review(sql, [claim("$.a", item, marker, decision="KEEP")], blocked=True)
+        self.assertEqual(rows["$.a"]["final_status"], "PRUNE", rows["$.a"])
+
+    def test_detached_positive_probe_and_limited_replay(self):
+        sql = "SELECT f(t.j,t.j) FROM db.t t WHERE t.id > 0"
+        body = "SELECT get_json_object(t.j,'$.a') FROM db.t t"
+        call = exclusion("f(t.j,t.j)", probe_sql=body+" WHERE t.id > 0")
+        first, second = (dict(call, consumer_start=offset) for offset in (sql.index("t.j"), sql.rindex("t.j")))
+        rows = self.review(sql, [
+            claim("$.a", dict(call, probe_sql=body, basis="output_or_control"), decision="KEEP"),
+            claim("$.partial", first), claim("$.both", first, second), claim("$.full", call),
+        ])
+        self.assertEqual(rows["$.a"]["final_status"], "UNKNOWN", rows["$.a"])
+        self.assertEqual(rows["$.partial"]["final_status"], "UNKNOWN", rows["$.partial"])
+        self.assertEqual(rows["$.both"]["final_status"], "PRUNE", rows["$.both"])
+        self.assertEqual(rows["$.full"]["final_status"], "PRUNE", rows["$.full"])
+
     def test_opaque_star_consumer(self):
         sql = "SELECT f(t.j), h(t.*) FROM db.t t"
         f = exclusion("f(t.j)")
@@ -169,9 +207,11 @@ class TestConsumerProof(unittest.TestCase):
         sql = "SELECT f(t.j) FROM db.t t"
         item = exclusion("f(t.j)", verifier="sqlglot", probe_sql=sql, verified_start=sql.index("f(t.j)"))
         with TemporaryDirectory() as td:
-            probes = review.verify_probes({"claims": [claim("$.b", item)]}, sql, "db.t", "spark", {}, [],
+            positive = claim("$.a", dict(item, basis="output_or_control"), decision="KEEP")
+            probes = review.verify_probes({"claims": [claim("$.b", item), positive]}, sql, "db.t", "spark", {}, [],
                                            lambda *args: {}, review.save, Path(td))
         self.assertEqual(probes["j", "$.b"]["status"], "UNKNOWN")
+        self.assertEqual(probes["j", "$.a"]["status"], "UNKNOWN")
 
     def test_failed_explicit_replay_cannot_use_local_binding_to_prune(self):
         sys.path.insert(0, str(REVIEW.parent))

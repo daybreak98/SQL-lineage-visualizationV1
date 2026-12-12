@@ -106,7 +106,7 @@ def remaining_sql(sql, spans):
     return bool(rest.strip(" \t\r\n;"))
 
 
-def context_spans(claim):
+def context_spans(claim, sql):
     """Allow source-backed single export markers as surrounding transport material."""
     spans = []
     for item in claim["evidence"]:
@@ -121,7 +121,18 @@ def context_spans(claim):
                 or re.search(r"\b(select|from|where|join|union|with|include|import|call|exec|set|use|insert|create|if|else)\b", text, re.I)
                 or re.search(r"[<\[]/?[#@]", text)):
             raise ValueError("context_only 仅接收已核实的单个导出标记，SQL 和控制结构请纳入复核")
-        spans.append((start, start + len(text)))
+        # Several individually plausible labels must not erase an executable
+        # clause, e.g. ORDER / BY / j / LIMIT / 2. Keep doubtful text in scope.
+        end = start + len(text)
+        line_end = sql.find("\n", end)
+        line = sql[sql.rfind("\n", 0, start) + 1:line_end if line_end >= 0 else len(sql)]
+        if line.strip() != text.strip() and not re.fullmatch(r"@[\w-]+@", text.strip()):
+            continue
+        if re.fullmatch(r"order|by|sort|distribute|cluster|limit|offset|having|qualify|group|"
+                        r"window|lateral|view|cross|and|or|on|except|intersect|minus|when|then",
+                        text.strip(), re.I):
+            continue
+        spans.append((start, end))
     return spans
 
 
@@ -132,15 +143,19 @@ def verify_probes(assessment, sql, table, dialect, schemas, original_sites, invo
         for ei, item in enumerate(claim["evidence"]):
             if "probe_sql" in item:
                 probe = item["probe_sql"]
-                if probe is True:
+                if probe is not True and (not isinstance(probe, str) or not probe.strip()):
+                    raise ValueError("probe_sql 须为可执行的局部 SQL 文本，或 true 以复用原文片段")
+                # A verbatim inner SELECT needs the same outer consumer whether
+                # provided as text or via the shorthand probe_sql=true.
+                span = source_span(sql, probe, item) if probe is not True else None
+                if probe is True or span:
                     if tokens is None:
                         try:
                             tokens = Dialect.get_or_raise(dialect).tokenize(sql)
                         except (SqlglotError, ValueError):
                             tokens = []
-                    probe = enclosing_query(sql, tokens, item)
-                if not isinstance(probe, str) or not probe.strip():
-                    raise ValueError("probe_sql 须为可执行的局部 SQL 文本，或 true 以复用原文片段")
+                    selected = dict(item, verified_start=span[0], snippet=probe) if span else item
+                    probe = enclosing_query(sql, tokens, selected)
                 grouped[probe].append((ci, ei, claim, item))
     if not grouped:
         return {}
@@ -179,13 +194,13 @@ def verify_probes(assessment, sql, table, dialect, schemas, original_sites, invo
             declared = (schemas or {}).get(table, {})
             bound |= declared.get("complete") is True and col in declared.get("columns", ())
             on_table = any(s["kind"] == "table_input" for s in anchors)
-            # For reconstructed probes the original analysis must independently bind the
-            # anchored expression. A user-supplied FROM in a stand-alone SELECT is insufficient.
+            # For a reconstruction require both the original binding and
+            # preservation of the task around the call, even for a KEEP.
             original_binding = original and any(s.get("column") == col and covers(original, s)
                                                 for s in original_sites)
             replayed = bool(not span and original_binding and
                             expression_replay(sql, probe, item, col, original_sites, dialect))
-            linked = bool(on_table and bound and (span or original_binding))
+            linked = bool(on_table and bound and (span or replayed))
             # A damaged export wrapper can hide the task's original bindings.
             # Map only verbatim SQLGlot tokens back to their original offsets.
             # Reconstructed expressions must use the original call's anchors.
@@ -218,11 +233,10 @@ def verify_probes(assessment, sql, table, dialect, schemas, original_sites, invo
         proven = [part for part in parts if part["linked"] and part["source"]]
         def supports(part, decision):
             return (part["engine_status"]==decision or
-                    (part["verifier"]=="sqlglot" and (part["engine_status"]=="UNKNOWN"
-                                                      or decision=="KEEP" and part["engine_status"] is None)
+                    (part["verifier"]=="sqlglot" and part["engine_status"]=="UNKNOWN"
                      and any(s["column"]==col for s in part["sqlglot_source_sites"])))
         claim = assessment["claims"][parts[0]["claim_index"]]
-        context = context_spans(claim)
+        context = context_spans(claim, sql)
         def complete_scope(parts):
             spans = [p["original_span"] for p in parts if p["original_span"]]
             return any(p["full_expression_replay"] for p in parts) or (
@@ -234,6 +248,15 @@ def verify_probes(assessment, sql, table, dialect, schemas, original_sites, invo
                  (p["basis"]=="output_or_control" and p["engine_status"]=="PRUNE" and complete_scope([p])))]
         covered = complete_scope(prune)
         missing = []
+        # A citation explicitly limited to one argument is not a contract
+        # for every other argument of the same rewritten call.
+        scoped = [claim["evidence"][p["evidence_index"]] for p in prune if p["full_expression_replay"]]
+        if covered and scoped and all("consumer_start" in item for item in scoped):
+            calls = [s for s in original_sites if s.get("column") == col and
+                     any(covers((e["verified_start"], e["verified_start"] + len(e["snippet"])), s)
+                         for e in scoped)]
+            missing = missing_consumers(col, calls, scoped)
+            covered = not missing
         if covered and any(p["engine_status"] != "PRUNE" for p in prune):
             # Full SQL text coverage alone proves nothing about how opaque
             # calls use j. Require one verified contract per unresolved read.

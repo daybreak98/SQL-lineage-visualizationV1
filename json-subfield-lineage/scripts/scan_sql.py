@@ -9,7 +9,7 @@ from sqlglot import Dialect, exp
 from sqlglot.optimizer.scope import Scope, traverse_scope
 from sqlglot.tokens import TokenType
 
-from app.services.subfield import analyze_subfields
+from app.services.subfield import analyze_subfields, has_generator_alias
 from app.services.subfield_hive_path import written_path as hive_path
 from app.services.subfield_spark_path import written_path as spark_path
 from app.services.subfield_parser import parse_with_json_path_positions
@@ -19,6 +19,7 @@ from app.services.subfield_result_parser import spark_generator_contract
 
 TEMPLATE = re.compile(r"[$#]\{[^}\r\n]*\}|\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}|[$#]\{|\{\{|\{%")
 FUNCTIONS = {"get_json_object", "json_tuple"}
+SORT_ROLES = {"ORDER", "SORT", "CLUSTER", "DISTRIBUTE"}
 OTHER_JSON = {"from_json", "to_json", "json_query", "json_value", "json_map", "parse_json"}
 SIMPLE_NAME = re.compile(r"^[\w]+$")
 
@@ -226,27 +227,62 @@ def direct_sources(scope, column, qualifier, schemas, visited=frozenset(), *,
             return _projection_bindings(source, matches[0], schemas, visited, branches, allow_default)
     elif type(source.expression) is exp.Select:
         projections = source.expression.selects
+        if has_generator_alias(projections, column):
+            return ()
         stars = [p for p in projections if p.is_star]
         explicit = [i for i, p in enumerate(projections)
                     if not p.is_star and p.alias_or_name.casefold() == column.casefold()]
         if len(explicit) == 1 and not stars and projections[explicit[0]].alias_or_name == column:
             return _projection_bindings(source, explicit[0], schemas, visited, branches, allow_default)
-        if len(stars) == 1 and not explicit and type(stars[0]) is exp.Star and not any(stars[0].args.values()):
-            return direct_sources(source, column, "", schemas, visited, branches=branches,
-                                  allow_default=allow_default)
+        if len(stars) == 1 and not explicit:
+            # A qualified star exports only the named relation, even when
+            # multiple JOIN inputs have the requested column. A generator
+            # may itself produce another slot with the same output name.
+            if any(spark_generator_contract(p) for p in projections):
+                return ()
+            star, alias = stars[0], ""
+            if type(star) is exp.Column and len(star.parts) == 2:
+                alias, star = star.table, star.this
+            if type(star) is exp.Star and not any(star.args.values()):
+                return direct_sources(source, column, alias, schemas, visited, branches=branches,
+                                      allow_default=allow_default)
     return ()
 
 
 def _clause(call):
     parent = call.parent
     while parent is not None:
-        for name in ("Where", "Having", "Join", "Qualify", "Window", "Order", "Group", "Lateral"):
+        for name in ("Where", "Having", "Join", "Qualify", "Window", "Order", "Sort", "Cluster",
+                     "Distribute", "Group", "Lateral"):
             if type(parent).__name__ == name:
+                if name == "Order" and isinstance(parent.parent, exp.Window):
+                    return "WINDOW"
                 return "ON" if name == "Join" else name.upper()
         if isinstance(parent, exp.Query):
             return "SELECT"
         parent = parent.parent
     return "EXPRESSION"
+
+
+def _generated_sort_alias(scope, node):
+    # Forward facts may see a physical homonym where the query orders by
+    # one of the named outputs of a multi-column generator.
+    return (scope and type(scope.expression) is exp.Select and isinstance(node, exp.Column)
+            and not node.table and _clause(node) in SORT_ROLES
+            and has_generator_alias(scope.expression.selects, node.name))
+
+
+def _site_sources(scope, node, schemas, selected):
+    """Resolve output-first sorting aliases before considering physical inputs."""
+    if scope and not node.table and _clause(node) in SORT_ROLES and type(scope.expression) is exp.Select:
+        projections = scope.expression.selects
+        matches = [i for i, p in enumerate(projections) if p.alias_or_name.casefold() == node.name.casefold()]
+        if any(isinstance(projections[i], exp.Alias) for i in matches):
+            if (len(matches) != 1 or projections[matches[0]].alias_or_name != node.name
+                    or any(p.is_star for p in projections)):
+                return ()
+            return _projection_bindings(scope, matches[0], schemas, frozenset(), (), False)
+    return direct_sources(scope, node.name, node.table, schemas, selected=selected)
 
 
 def scan(sql, dialect, table, schemas=None, review_columns=(), *, facts=None):
@@ -335,8 +371,10 @@ def scan(sql, dialect, table, schemas=None, review_columns=(), *, facts=None):
                         continue
                     columns = [None]
                 elif type(node.this) is exp.Identifier and len(node.parts)<=2:
-                    columns = [col for src,col,_,_ in direct_sources(
-                                   scope,node.name,node.table,schemas,selected=predicate_inputs.get(id(node)))
+                    if _generated_sort_alias(scope, node):
+                        continue
+                    columns = [col for src,col,_,_ in _site_sources(
+                                   scope,node,schemas,predicate_inputs.get(id(node)))
                                if (src or "").casefold()==table.casefold() and col
                                and col.casefold() in review_names]
                     # The engine can bind a renamed input by ordinal even
@@ -401,6 +439,7 @@ def scan(sql, dialect, table, schemas=None, review_columns=(), *, facts=None):
                 if function == "json_tuple":
                     refs = [u for u in refs if u.get("slot") == slot]
                 blocked = (qualified or function in shadowed or TEMPLATE.search(raw) or
+                           _generated_sort_alias(scope, source_expr) or
                            (function == "get_json_object" and len(args) != 2))
                 if function == "get_json_object" and input_path and not blocked:
                     inner, steps = source_expr, (JSON_REPARSE,)
@@ -421,10 +460,9 @@ def scan(sql, dialect, table, schemas=None, review_columns=(), *, facts=None):
                     bindings.append((source, column, path, "engine", ()))
                 elif (not pairs and not any(u.get("macro") for u in refs) and not blocked and type(source_expr) is exp.Column
                       and not source_expr.is_star and len(source_expr.parts) <= 2
-                      and (qualifier or role in ("SELECT", "WHERE", "ON", "LATERAL"))):
+                      and (qualifier or role in SORT_ROLES or role in ("SELECT", "WHERE", "ON", "LATERAL"))):
                     try:
-                        resolved = direct_sources(scope, source_expr.name, qualifier, schemas,
-                                                  selected=predicate_inputs.get(id(source_expr)))
+                        resolved = _site_sources(scope, source_expr, schemas, predicate_inputs.get(id(source_expr)))
                     except Exception:
                         resolved = ()
                     bindings.extend((src, col, input_path, "ast" if src else "unresolved", branches)

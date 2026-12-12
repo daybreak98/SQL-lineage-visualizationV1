@@ -11,6 +11,9 @@ import sys
 import tempfile
 
 from review import HERE, add_candidates, read_json, save
+from engine_request import load_request
+from review_health import _validated_output
+from release_info import VERSION
 from prepare_input import stable_hash
 from ingest_audit import clean_for_review
 from parameters import replay
@@ -81,13 +84,21 @@ def score(gold, decisions, hashes=None, instances=None):
         # Retain legacy labels for ordinary non-parameterized tasks.
         if instances is not None and key[0] in instances and result not in ("VERSION_MISMATCH", "MISSING"):
             task = instances[key[0]]
-            fields = ("sql_sha256", "params_ref", "instance_sha256", "context_sha256", "table", "dialect", "scope")
+            extra = task.get("supplement", {})
+            if key[2] in extra.get("accepted_keys", {}).get(key[1], ()):
+                task = extra
+            fields = ("sql_sha256", "params_ref", "params_sha256", "instance_sha256", "context_sha256",
+                      "table", "dialect", "scope")
             if any(field in row and row[field] != task.get(field) for field in fields):
                 result = "VERSION_MISMATCH"
             elif task.get("params_ref") and not (
                     row.get("instance_sha256") or row.get("context_sha256") or
                     (row.get("sql_sha256") and row.get("params_ref"))):
                 result = "INSTANCE_UNVERIFIED"
+            elif task.get("review_health") == "FAIL":
+                result = "FAILED"
+            elif result == "PRUNE" and task.get("review_health", "OK") != "OK":
+                result = "UNVERIFIED_PRUNE"
         counts[label][result] += 1
         if result != label:
             misses.append({**row, "actual":result})
@@ -106,6 +117,68 @@ def group_keys(keys):
     for column, path in sorted(keys):
         grouped[column].append(path)
     return dict(grouped)
+
+
+def verify_report(directory, data, args, source_ref, path, inventory, candidate_ref):
+    """Bind decisions used for coverage and scoring to this invocation and its saved evidence."""
+    provenance = read_json(directory/"provenance.json")
+    original = sha256(path.read_bytes()).hexdigest()
+    params = args.parameter_sets.get(source_ref, {})
+    expected = {"source_ref":source_ref, "table":args.table, "dialect":args.dialect,
+                "package_version":VERSION, "original_sha256":original,
+                "sql_sha256":sha256((directory/"analysis.sql").read_bytes()).hexdigest(),
+                "supplied_keys_sha256":stable_hash(sorted({(c,p) for c,paths in inventory.items() for p in paths}))}
+    if (not isinstance(provenance,dict) or not data.get("context_sha256")
+            or data["context_sha256"] != provenance.get("context_sha256")
+            or any(data.get(k) != v or provenance.get(k) != v for k,v in expected.items())
+            or sha256((directory/"original.sql").read_bytes()).hexdigest() != original
+            or provenance.get("candidate_ref") != (candidate_ref if inventory else None)
+            or provenance.get("params_ref") != params.get("source")
+            or (params and stable_hash(read_json(directory/"parameters.json")) != stable_hash(params["values"]))):
+        raise ValueError("任务报告、原文或参数与本次输入不符")
+    if not isinstance(data.get("runs"),list) or not data["runs"] or data["runs"] != provenance.get("runs"):
+        raise ValueError("引擎调用清单缺失或与存档不符")
+    records = {run["file"]:run for run in data["runs"]}
+    if data["engine_health"] != "OK" and data["review_health"] == "OK" and not data.get("local_recovery"):
+        raise ValueError("引擎降级且缺少局部核验")
+    runs = {}
+    comparisons = None
+    for entry in data["entries"]:
+        status = entry["status"]
+        if status == "UNKNOWN" or (status == "PRUNE" and data["review_health"] != "OK"):
+            continue
+        col, key = entry["column"], entry["path"]
+        if entry.get("decision_source") in ("AGENT_EVIDENCE", "LOCAL_VERIFIED"):
+            if comparisons is None:
+                saved = read_json(directory/"comparison.json")
+                if not isinstance(saved,list) or saved != data["comparison"]:
+                    raise ValueError("复核结论与存档不符")
+                comparisons = {(row["column"],row["path"]):row for row in saved}
+            row = comparisons.get((col,key), {})
+            if (row.get("entry_id") != entry["id"] or row.get("final_status") != status
+                    or row.get("verdict") != entry["decision_source"] or not entry.get("decision_ref")
+                    or row.get("decision_ref") != entry["decision_ref"]):
+                raise ValueError(f"{col} {key} {status} 缺少对应的独立核验记录")
+        else:
+            name, index = entry.get("run"), entry.get("index")
+            if (name not in ("observed.json", "explicit-001.json") or type(index) is not int or index < 0
+                    or entry.get("engine_status") != status or (status == "PRUNE" and data["engine_health"] != "OK")):
+                raise ValueError(f"{col} {key} {status} 缺少有效引擎记录")
+            if name not in runs:
+                runs[name] = _validated_output(directory/name,args.table,args.dialect)
+                flags = ["--all-keys"] if name == "observed.json" else ["--path-map","explicit-paths.json"]
+                argv = ["--sql","analysis.sql","--table",args.table,"--dialect",args.dialect,"--no-ingest",*flags]
+                try:
+                    digest = load_request(argv, directory)[4]
+                except SystemExit as exc:
+                    raise ValueError("无法核对引擎输入与候选范围") from exc
+                if records[name].get("input_sha256") != digest or runs[name].get("input_sha256") != digest:
+                    raise ValueError("引擎输入摘要缺失或与本次分析范围不符，请用同版引擎重新生成报告")
+            run = runs[name]
+            raw = run["columns"][col]["entries"][index]
+            if (run["engine_health"] == "FAIL" or (status == "PRUNE" and run["engine_health"] != "OK")
+                    or raw["path"] != key or raw["status"] != status):
+                raise ValueError(f"{col} {key} {status} 与引擎记录不符")
 
 
 def run_task(job, args, base, inventory, *, supplement=False):
@@ -150,6 +223,9 @@ def run_task(job, args, base, inventory, *, supplement=False):
         if not isinstance(data,dict) or not isinstance(metadata,dict):
             raise ValueError("任务报告必须是 JSON 对象")
         entries = data["entries"] if data else []
+        if not isinstance(entries,list) or (data and any(
+                data.get(field) not in ("OK","PARTIAL","FAIL") for field in ("review_health","engine_health"))):
+            raise ValueError("任务报告逐键结果或健康状态无效")
         decisions = {}
         for item in entries:
             key = source_ref, item["column"], item["path"]
@@ -157,7 +233,12 @@ def run_task(job, args, base, inventory, *, supplement=False):
                     or not key[2].startswith("$") or item["status"] not in ("KEEP","PRUNE","UNKNOWN")):
                 raise ValueError("任务报告包含重复键、无效路径或无效状态")
             decisions[key] = item["status"]
-    except (OSError,ValueError,KeyError,TypeError) as exc:
+        if data and (data["review_health"] == "OK" or "KEEP" in decisions.values()):
+            verify_report(directory,data,args,source_ref,path,inventory,candidate_ref)
+        if done.returncode:
+            status = directory/"status.txt"
+            error = (status.read_text(encoding="utf-8", errors="replace") if status.is_file() else done.stderr)[-2000:]
+    except (OSError,ValueError,KeyError,TypeError,IndexError,RecursionError) as exc:
         return {"sql":source_ref,"sha256":None,"instance_sha256":None,"directory":directory.name,
                 "exit_code":done.returncode if done else None,"review_mode":mode,
                 "review_health":"FAIL","engine_health":"FAIL","counts":{},
@@ -176,7 +257,7 @@ def run_task(job, args, base, inventory, *, supplement=False):
            "context_sha256":data.get("context_sha256"), "review_health":health,
            "engine_health":engine_health,"review_mode":mode,"counts":dict(counts)}
     if done.returncode:
-        row["error"] = ((directory/"status.txt").read_text() if (directory/"status.txt").is_file() else done.stderr)[-2000:]
+        row["error"] = error
     elif not data:
         row["error"] = "未取得逐任务复核报告"
     return row, decisions
@@ -198,12 +279,15 @@ def complete_task(job, first, expected, args, base):
         if extra["review_health"] != "FAIL":
             # A fresh review may also enumerate old keys automatically. Accept
             # only the requested missing cells, including explicit UNKNOWNs.
+            accepted = set()
             for col, path in missing:
                 key = ref, col, path
                 if key in replayed:
                     decisions[key] = replayed[key]
+                    accepted.add((col,path))
                     if replayed[key] == "PRUNE" and extra["review_health"] != "OK":
                         blocked.add((col,path))
+            extra["accepted_keys"] = group_keys(accepted)
         row["baseline_counts"] = row["counts"]
         row["counts"] = dict(Counter(decisions.values()))
     row["missing_keys"] = len(expected) - len(decisions)
@@ -229,7 +313,7 @@ def coverage(expected, rows, decisions):
         status = "UNKNOWN"
         if tasks.get("KEEP"):
             status = "KEEP"
-        elif (col,path) not in blocked and len(tasks.get("PRUNE", ())) == len(rows):
+        elif rows and (col,path) not in blocked and len(tasks.get("PRUNE", ())) == len(rows):
             status = "PRUNE"
         results.append({"column":col,"path":path,"status":status,"tasks":dict(tasks)})
     return results
