@@ -25,7 +25,7 @@ _DECODER = json.JSONDecoder()
 _REPARSE_PATH_MARKER = "::json"
 
 
-def _decode_components(path, *, diagnose=False):
+def _decode_components(path, *, diagnose=False, selectors=False):
     if not isinstance(path, str) or not path.startswith("$") or not 1 < len(path) <= 1024:
         return None
     i, tokens = 1, []
@@ -36,6 +36,9 @@ def _decode_components(path, *, diagnose=False):
         elif m := _INDEX.match(path, i):
             tokens.append(("index", int(m[1])))
             i = m.end()
+        elif selectors and path.startswith("[*]", i):
+            tokens.append(("any_element", None))
+            i += 3
         elif diagnose and (m := _EXTENDED_INDEX.match(path, i)):
             kind = "negative_index" if m[2].startswith("-") else "dotted_index"
             tokens.append((kind, m[2]))
@@ -76,6 +79,22 @@ def _decode_components(path, *, diagnose=False):
 def decode_candidate(path):
     """Return canonical typed JSONPath components; quoted dots are not separators."""
     return _decode_components(path)
+
+
+def decode_selector(path):
+    """Allow wildcards in read evidence, never as candidate deletion keys."""
+    return _decode_components(path, selectors=True)
+
+
+def array_prefix(tokens):
+    """Return the concrete path up to the first wildcard, or None for an ordinary lookup."""
+    for i, (kind, _) in enumerate(tokens):
+        if kind == "any_element":
+            # $.a::json[*] still identifies the $.a input, not a parser step.
+            while i and tokens[i - 1][0] not in {"key", "index"}:
+                i -= 1
+            return tokens[:i]
+    return None
 
 
 def opaque_path_sites(sql, dialect, facts):
@@ -292,11 +311,13 @@ _INCOMPLETE_REASON = "没有完整追清最终结果的来源，不能确认可�
 
 _GAP_FROM_EVIDENCE = {
     "dynamic_json_key": "DYNAMIC_PATH",
+    "opaque_star_argument": "OPAQUE_STAR_ARGUMENT",
     "wildcard_result_shape": "JSON_SHAPE_UNVERIFIED",
     "json_text_coercion": "JSON_SHAPE_UNVERIFIED",
     "json_conversion": "JSON_SHAPE_UNVERIFIED",
     "unresolved_source_namespace": "SOURCE_BINDING_UNRESOLVED",
     "unqualified_source": "SOURCE_BINDING_UNRESOLVED",
+    "unverified_table_column_order": "SOURCE_BINDING_UNRESOLVED",
     "unresolved_result_column": "SOURCE_BINDING_UNRESOLVED",
     "source_not_bound_in_result": "SOURCE_BINDING_UNRESOLVED",
     "ambiguous_relation_scope": "SOURCE_BINDING_UNRESOLVED",
@@ -320,12 +341,28 @@ def _evidence_gap_codes(gaps, opaque):
     return sorted(codes) if codes else ["SQL_VALUE_DEPENDENCY_UNVERIFIED"]
 
 
+def _index_by_root_key(demands):
+    """Index only disjoint named roots. Whole values and arrays need a full scan."""
+    index = {}
+    for lane in ("reads", "gaps"):
+        for row in demands[lane]:
+            path = row["path"]
+            if not path or path[0][0] != "key":
+                return None
+            if path[0] not in index:
+                index[path[0]] = {"reads": [], "gaps": []}
+            index[path[0]][lane].append(row)
+    return index
+
+
 def _candidate_decision(path, demands, parsed, *, hive=False, incomplete_reason=_INCOMPLETE_REASON,
-                        has_unresolved_settings=False, udf_reads=()):
+                        has_unresolved_settings=False, udf_reads=(), root_index=None):
     candidate = _candidate_tokens(path, hive)
     if candidate is None:
         reason, gap = _invalid_path_reason(path)
         return "UNKNOWN", reason, [], [gap]
+    if root_index is not None and candidate[0][0] == "key":
+        demands = {**demands, **root_index.get(candidate[0], {"reads": (), "gaps": ()})}
     presence = [r for r in demands["reads"] if candidate and r.get("root_null_test")]
     reads = [r for r in demands["reads"] if _interferes(candidate, r["path"])
              and not (candidate and r.get("root_null_test"))]
@@ -442,16 +479,37 @@ def _column_evidence(demands, source, column, facts, single_root):
 _MAX_AUTO_PRUNING_PATHS = 5_000
 
 
-def _observed_reparse_carriers(reads):
-    for read in reads:
+def _supplemental_tokens(demands, uses, selector_inputs, source, column):
+    # Preserve reparse and split carriers first, even at the discovery limit.
+    for read in demands["reads"]:
         path = read["path"]
         for index, part in enumerate(path):
             if not index or (part != JSON_REPARSE and part[0] not in {"split_part","split_sql","dynamic_split"}):
                 continue
-            prefix = path[:index]
-            spelling = render_path(prefix)
-            if spelling is not None and decode_candidate(spelling) == prefix:
-                yield spelling
+            yield path[:index]
+    for read in demands["reads"]:
+        if prefix := array_prefix(read["path"]):
+            yield prefix
+    for rows, field in ((uses, "path"), (selector_inputs, "selector_path")):
+        for use in rows:
+            selector = use.get(field)
+            if (isinstance(selector, str) and "[*]" in selector
+                    and not use.get("binding_status") and not use.get("macro")
+                    and _same_name(use.get("source"), source) and _same_name(use.get("column"), column)
+                    and (prefix := array_prefix(decode_selector(selector) or ()))):
+                yield prefix
+    # Bound arguments remain gaps. Neither a wrapper nor a reparsed array
+    # establishes what a function consumes from its input.
+    for gap in demands["gaps"]:
+        path = gap["path"]
+        if path not in demands["opaque_paths"]:
+            continue
+        for i, (kind, _) in enumerate(path):
+            if kind in {"parse", "split_part", "split_sql", "dynamic_split"}:
+                yield path[:i]
+                break
+        prefix = array_prefix(path)
+        yield path if prefix is None else prefix
 
 
 def _key_inventory(schemas, inventories, source, column, hive=False):
@@ -556,7 +614,10 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
         omitted_carriers = False
         if not has_candidate_list:
             seen = set(candidates)
-            for path in _observed_reparse_carriers(demands["reads"]):
+            for tokens in _supplemental_tokens(demands, uses, facts.get("selector_inputs", ()), source, column):
+                path = render_path(tokens)
+                if not path or decode_candidate(path) != tokens:
+                    continue
                 if path not in seen:
                     if len(candidates) >= _MAX_AUTO_PRUNING_PATHS:
                         omitted_carriers = True
@@ -570,7 +631,7 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
         else:
             note = None if inventory_complete else f"{missing_inventory}；只列能找到的键，不能代替整列检查。"
         if omitted_carriers:
-            note = (note or "") + f" 已达到 {_MAX_AUTO_PRUNING_PATHS} 个候选的额外载体补充上限，另有再解析载体未列出。"
+            note = (note or "") + f" 已达到 {_MAX_AUTO_PRUNING_PATHS} 个候选的补充上限，部分额外候选未列出。"
         summaries.append({"source": source, "column": column, "candidate_count": len(candidates),
                           "inventory_complete": inventory_complete, "explicit_paths": explicit,
                           "column_evidence": _column_evidence(demands, source, column, facts,
@@ -578,10 +639,11 @@ def assess_pruning(sql, dialect, targets, schemas: Mapping, inventories: Mapping
                           "candidate_coverage": {"reparse_carrier_limit": _MAX_AUTO_PRUNING_PATHS,
                                                  "omitted_reparse_carriers": omitted_carriers},
                           "decision_scope": scope, "note": note})
+        root_index = _index_by_root_key(demands) if len(candidates) > 1 else None
         for path in candidates:
             status, reason, evidence, gaps = _candidate_decision(
                 path, demands, complete, hive=hive, incomplete_reason=incomplete_reason,
-                has_unresolved_settings=bool(unresolved_settings), udf_reads=udf_reads,
+                has_unresolved_settings=bool(unresolved_settings), udf_reads=udf_reads, root_index=root_index,
             )
             requires_catalog = require_complete_key_inventory or not explicit
             if status == "PRUNE" and requires_catalog:

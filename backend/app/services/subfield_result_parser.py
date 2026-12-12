@@ -1394,6 +1394,17 @@ def parse_result_statements(
                                 native_tuple=native_tuple, keep_sql_escapes=spark_keep_sql_escapes,
                             )
                         )
+                if spark and not unresolved_function_ddl and "struct" not in macros and "struct" not in function_bindings:
+                    for constructor in node.find_all(exp.Struct):
+                        if (not _original_call_is(constructor, sql, "struct")
+                                or not any(field.is_star for field in constructor.expressions)):
+                            continue
+                        constructor.meta["pruning_struct_star"] = True
+                        serializer = constructor.parent
+                        if (len(constructor.expressions) == 1 and type(serializer) is exp.JSONFormat
+                                and set(serializer.args) == {"this"} and _original_call_is(serializer, sql, "to_json")
+                                and "to_json" not in macros and "to_json" not in function_bindings):
+                            serializer.meta["pruning_struct_star_json"] = True
                 if spark and not unresolved_function_ddl and not any(
                     name in macros or name in function_bindings for name in ("to_json", "named_struct")
                 ):

@@ -1,4 +1,5 @@
 import sys
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 import pytest
@@ -10,9 +11,10 @@ if str(backend_root) not in sys.path:
 
 from app.db import sqlite as sqlite_db
 
-TEST_DB_PATH = backend_root / ".pytest_cache" / "metadata_test.db"
-# Importing app.main during collection runs migrations before any fixture.
-TEST_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+# app.main migrates during collection. Two pytest processes must never
+# unlink each other's SQLite files, including the journal and WAL.
+_test_directory = TemporaryDirectory(prefix="lineage-pytest-")
+TEST_DB_PATH = Path(_test_directory.name) / "metadata_test.db"
 sqlite_db.DB_PATH = TEST_DB_PATH
 
 

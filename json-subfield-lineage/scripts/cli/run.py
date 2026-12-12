@@ -17,7 +17,7 @@
   --all-keys                  每个字段都输出全部已观察键的结论（不只是点名路径）
   --dialect hive|spark        默认 hive
   --no-ingest                 跳过严格 CSV 容器解码（始终保留语句及任务边界）
-  --schema PATH               源列清单 JSON：{"db.t": {"columns": [...], "complete": true}}
+  --schema PATH               完整目录需要 columns、complete、version、evidence 和对应列的 json_paths
   --out PATH                  结果写入 JSON 文件
   --quiet                     只输出结果，不输出进度
 """
@@ -33,16 +33,18 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "vendor"))
 sys.path.insert(0, os.path.join(HERE, "engine"))
+sys.path.insert(1, os.path.dirname(HERE))
 
 import logging  # noqa: E402
 
 import sqlglot  # noqa: E402
 from ingest_audit import clean_for_review  # noqa: E402
+from release_info import SQLGLOT_VERSION, VERSION
 
 # sqlglot 会对 Hive 不支持的写法打 warning；那不影晌结果，默认压掉
 logging.getLogger("sqlglot").setLevel(logging.ERROR)
 
-SUPPORTED_SQLGLOT = "30.31.0"
+SUPPORTED_SQLGLOT = SQLGLOT_VERSION
 
 
 def analyse(sql, dialect, schemas):
@@ -53,8 +55,9 @@ def analyse(sql, dialect, schemas):
 def columns_of(result, table):
     inputs = [item for m in result.get("mappings", []) for item in m.get("inputs", [])]
     return list(dict.fromkeys(
-        row["column"] for row in inputs + result.get("uses", [])
-        if row.get("source") == table and isinstance(row.get("column"), str) and row["column"]
+        row["column"] for row in inputs + result.get("uses", []) + result.get("selector_inputs", [])
+        if (row.get("source") or "").casefold() == table.casefold()
+        and isinstance(row.get("column"), str) and row["column"]
     ))
 
 
@@ -135,6 +138,17 @@ def _task_results(a, task, text, scanned, schemas, inventories, udf_sql, facts, 
     def batch(ts):
         assessment=_assessment(text,scanned,a.dialect,ts,schemas or {},facts,inventories,udf_sql,
                                bool(a.require_complete_inventory))
+        if a.all_keys and any(t["paths"] is not None for t in ts):
+            # Preserve the automatic inventory gate for extra keys. Combining
+            # targets before assessment would treat all observed paths as named.
+            automatic = _assessment(text, scanned, a.dialect, [dict(t, paths=None) for t in ts],
+                                    schemas or {}, facts, inventories, udf_sql, True)
+            explicit = {(e["column"], e["path"]) for e in assessment["entries"]}
+            assessment["entries"].extend(e for e in automatic["entries"]
+                                         if (e["column"], e["path"]) not in explicit)
+            for target, extra in zip(assessment["targets"], automatic["targets"]):
+                target.update(decision_scope="EXPLICIT_AND_OBSERVED", note=extra.get("note"),
+                              candidate_coverage=extra.get("candidate_coverage", {}))
         replayed = {}
         replay_gaps={"SESSION_SETTING_UNVERIFIED","ANALYSIS_INCOMPLETE"}
         if (a.path or a.path_map) and not udf_sql and not task["unresolved_template"] and any(
@@ -286,8 +300,6 @@ def main(argv=None):
         for rel, spec in schemas.items():
             if not isinstance(spec, dict):
                 continue
-            spec.setdefault("version", spec.get("version") or "local")
-            spec.setdefault("evidence", spec.get("evidence") or "--schema")
             paths = spec.get("json_paths")
             if isinstance(paths, dict):
                 inventories[rel] = {k: v for k, v in paths.items() if isinstance(v, list)}
@@ -295,7 +307,8 @@ def main(argv=None):
 
     inspection=clean_for_review(raw,a.dialect,decode_container=not a.no_ingest,udf_sql=udf_sql)
     tasks=inspection["task_ranges"]
-    report={"tool":"subfield-lineage-cli","sqlglot":sqlglot.__version__,"dialect":a.dialect,"table":a.table,
+    report={"tool":"subfield-lineage-cli","package_version":VERSION,
+            "sqlglot":sqlglot.__version__,"dialect":a.dialect,"table":a.table,
             "blocks":len(tasks),"ingest":inspection["strategies"],"columns":{},
             "notes":list(inspection["notes"]),"engine_health":inspection["engine_health"],
             "statement_count":inspection["statement_count"],"complete":inspection["complete"],
@@ -318,6 +331,22 @@ def main(argv=None):
             report["notes"].append(f"任务 {task['id']} 的原文读点发现失败：{type(exc).__name__}")
             if report["engine_health"]=="OK":
                 report["engine_health"]="PARTIAL"
+        if (("[*]" in scanned or (re.search(r"\bjoin\b", scanned, re.I)
+                                  and re.search(r"\bget_json_object\b", scanned, re.I)))
+                and (a.all_keys or not (a.path_map or a.path)) and task["engine_health"] != "FAIL"):
+            # Discover omitted wildcard and JOIN predicate source columns,
+            # then ask the normal demand walker to decide the live paths.
+            from scan_sql import scan
+            try:
+                audit = scan(scanned, a.dialect, a.table, schemas, facts=facts)
+                facts["selector_inputs"] = [p for p in audit["occurrences"]
+                                            if p.get("path") and (p.get("selector_path") or p.get("role")=="ON")]
+                if audit["errors"]:
+                    report["notes"].extend(audit["errors"])
+                    report["engine_health"] = "PARTIAL"
+            except (sqlglot.errors.SqlglotError, ValueError, RecursionError) as exc:
+                report["notes"].append(f"任务 {task['id']} 的通配符或关联条件列发现失败，{type(exc).__name__}")
+                report["engine_health"] = "PARTIAL"
         blocks.append((task,text,scanned,facts))
     known=list(dict.fromkeys(name for *_,result in blocks for name in columns_of(result,a.table)))
     names=list(dict.fromkeys(a.column)) if a.column else known
@@ -340,7 +369,7 @@ def main(argv=None):
             report["notes"].append(f"任务 {task['id']} 的逐列评审失败："+ "、".join(failed))
         for name,col in cols.items():
             if col.get("candidate_coverage",{}).get("omitted_reparse_carriers"):
-                report["notes"].append(f"任务 {task['id']} 的 {name} 有额外再解析载体未自动枚举，须按需点名复核")
+                report["notes"].append(f"任务 {task['id']} 的 {name} 有额外候选未枚举，请核对再解析、数组与函数输入")
         task_reports.append(dict(public,columns=cols))
     if task_reports and all(task["engine_health"]=="FAIL" for task in task_reports):
         report["engine_health"]="FAIL"

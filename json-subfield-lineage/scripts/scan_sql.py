@@ -2,6 +2,7 @@
 import re
 from collections import defaultdict
 from bisect import bisect_right
+from hashlib import sha256
 from typing import NamedTuple, Optional
 
 from sqlglot import Dialect, exp
@@ -12,8 +13,8 @@ from app.services.subfield import analyze_subfields
 from app.services.subfield_hive_path import written_path as hive_path
 from app.services.subfield_spark_path import written_path as spark_path
 from app.services.subfield_parser import parse_with_json_path_positions
-from app.services.subfield_pruning import decode_candidate, opaque_path_sites, render_path
-from app.services.subfield_result_demands import JSON_REPARSE, split_part
+from app.services.subfield_pruning import array_prefix, decode_candidate, decode_selector, opaque_path_sites, render_path
+from app.services.subfield_result_demands import JSON_REPARSE, join_bindings, scope_inputs, split_part
 from app.services.subfield_result_parser import spark_generator_contract
 
 TEMPLATE = re.compile(r"[$#]\{[^}\r\n]*\}|\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}|[$#]\{|\{\{|\{%")
@@ -78,7 +79,7 @@ def _static_path(sql, tokens, function, dialect):
         return render_path((("key", token.text),))
     selectors, exact = (hive_path if dialect == "hive" else spark_path)(raw)
     path = render_path(selectors)
-    return path if exact and path and decode_candidate(path) is not None else None
+    return path if exact and path and decode_selector(path) == selectors else None
 
 
 def _relation_name(table):
@@ -163,7 +164,7 @@ def _projection_bindings(scope, slot, schemas, visited, branches, allow_default)
 
 
 def direct_sources(scope, column, qualifier, schemas, visited=frozenset(), *,
-                   branches=(), allow_default=False):
+                   branches=(), allow_default=False, selected=None):
     """Trace named bare projections, preserving each positional UNION ALL branch."""
     if not scope or not column or TEMPLATE.search(column) or id(scope) in visited or len(visited) >= 32:
         return ()
@@ -176,7 +177,8 @@ def direct_sources(scope, column, qualifier, schemas, visited=frozenset(), *,
         return ()
     if set(scope.expression.args) & {"pivots", "match", "match_recognize"}:
         return ()
-    selected = scope.selected_sources
+    if selected is None:
+        selected = scope.selected_sources
     if qualifier:
         if qualifier not in selected:
             return ()
@@ -247,8 +249,9 @@ def _clause(call):
     return "EXPRESSION"
 
 
-def scan(sql, dialect, table, schemas=None, review_columns=()):
-    """Return original syntax sites; 'ast' bindings are SQL-named candidates for engine replay."""
+def scan(sql, dialect, table, schemas=None, review_columns=(), *, facts=None):
+    """Return original syntax sites. Supplied facts must use this SQL, dialect and schema."""
+    review_names = {col.casefold() for col in review_columns or ()}
     report = {"occurrences": [], "template_markers": [], "errors": [], "tables": [],
               "statement_count": 0, "target_table": table, "coverage_notes": [], "source_anchors":[]}
     try:
@@ -266,10 +269,21 @@ def scan(sql, dialect, table, schemas=None, review_columns=()):
     report["statement_count"] = sum(node is not None for node in statements)
     starts = {t.start: i for i, t in enumerate(tokens)}
     uses = defaultdict(list)
+    column_uses = defaultdict(set)
     opaque_paths = defaultdict(list)
     try:
-        facts = analyze_subfields(sql, dialect, schemas)
+        if facts is None:
+            facts = analyze_subfields(sql, dialect, schemas)
+        elif facts:
+            coverage = facts.get("coverage", {})
+            if coverage.get("dialect") != dialect or coverage.get("sql_sha256") != sha256(sql.encode()).hexdigest():
+                raise ValueError("候选扫描与预解析的 SQL 或方言不一致")
         for use in facts.get("uses", []):
+            if (review_names and use.get("kind") == "WHOLE_RAW" and use.get("path") == "$"
+                    and not use.get("binding_status") and not use.get("macro")):
+                pos = use.get("position") or {}
+                column_uses[use.get("statement"), pos.get("start"), pos.get("end")].add(
+                    (use.get("source"), use.get("column")))
             if use.get("kind") in ("EXTRACT", "TUPLE_REQUEST"):
                 pos = use.get("position") or {}
                 uses[(use.get("statement"), pos.get("start"), use["kind"])].append(use)
@@ -289,12 +303,24 @@ def scan(sql, dialect, table, schemas=None, review_columns=()):
             continue
         if isinstance(statement, exp.Command):
             report["coverage_notes"].append({"statement": ordinal, "type": "opaque_command"})
-        owners = {}
+        owners, predicate_inputs, physical_inputs = {}, {}, set()
         try:
             for num, scope in enumerate(traverse_scope(statement), 1):
-                for _, source in scope.selected_sources.values():
+                _, inputs = scope_inputs(scope)
+                for _, _, source in inputs.values():
                     if isinstance(source, exp.Table) and _relation_name(source):
                         tables.add(_relation_name(source))
+                        physical_inputs.add(id(source))
+                # A SEMI/ANTI right alias can be reused by another JOIN.
+                # Only the local ON expression may resolve through this map.
+                for join, bindings in join_bindings(scope, inputs):
+                    on = join.args.get("on")
+                    if on is None:
+                        continue
+                    visible = {inputs[id(ref)][0]: (ref, src) for ref, src in bindings.values()}
+                    for operand in on.walk(prune=lambda item: isinstance(item, exp.Query)):
+                        if isinstance(operand, exp.Column):
+                            predicate_inputs[id(operand)] = visible
                 for node in scope.walk():
                     owners.setdefault(id(node), (scope, "%s:%s" % (ordinal, num)))
         except Exception as exc:
@@ -305,13 +331,23 @@ def scan(sql, dialect, table, schemas=None, review_columns=()):
                 if not scope:
                     continue
                 if isinstance(node, exp.Table):
-                    if (_relation_name(node) or "").casefold()!=table.casefold() or not any(
-                            source is node for _, source in scope.selected_sources.values()):
+                    if (_relation_name(node) or "").casefold()!=table.casefold() or id(node) not in physical_inputs:
                         continue
                     columns = [None]
                 elif type(node.this) is exp.Identifier and len(node.parts)<=2:
-                    columns = [col for src,col,_,_ in direct_sources(scope,node.name,node.table,schemas)
-                               if (src or "").casefold()==table.casefold() and col in review_columns]
+                    columns = [col for src,col,_,_ in direct_sources(
+                                   scope,node.name,node.table,schemas,selected=predicate_inputs.get(id(node)))
+                               if (src or "").casefold()==table.casefold() and col
+                               and col.casefold() in review_names]
+                    # The engine can bind a renamed input by ordinal even
+                    # where the lexical source walk has no column names.
+                    # Join strictly on this occurrence, never the tail name.
+                    pos = node.this.meta
+                    bound = column_uses.get((ordinal, pos.get("start"), pos.get("end", -1) + 1), ())
+                    if not columns and len(bound) == 1:
+                        source, col = next(iter(bound))
+                        if (source or "").casefold() == table.casefold() and col and col.casefold() in review_names:
+                            columns = [col]
                 else:
                     continue
                 if not columns:
@@ -387,7 +423,8 @@ def scan(sql, dialect, table, schemas=None, review_columns=()):
                       and not source_expr.is_star and len(source_expr.parts) <= 2
                       and (qualifier or role in ("SELECT", "WHERE", "ON", "LATERAL"))):
                     try:
-                        resolved = direct_sources(scope, source_expr.name, qualifier, schemas)
+                        resolved = direct_sources(scope, source_expr.name, qualifier, schemas,
+                                                  selected=predicate_inputs.get(id(source_expr)))
                     except Exception:
                         resolved = ()
                     bindings.extend((src, col, input_path, "ast" if src else "unresolved", branches)
@@ -416,8 +453,10 @@ def scan(sql, dialect, table, schemas=None, review_columns=()):
             continue
         linked = []
         for outer in grouped[key][:1]:
-            suffix = decode_candidate(outer["input_path"])
+            suffix = decode_selector(outer["input_path"])
             for inner in inner_rows:
+                # A wildcard output has unknown shape. Never project another
+                # selector through it as if the array were a concrete item.
                 prefix = decode_candidate(inner.get("path"))
                 if not suffix or not prefix or not inner.get("source"):
                     continue
@@ -432,5 +471,14 @@ def scan(sql, dialect, table, schemas=None, review_columns=()):
                                      any(not inner.get("source") for inner in inner_rows)]
     report["occurrences"] = sorted((r for group in grouped.values() for r in group),
                                    key=lambda row: (row["start"], row["slot"]))
+    # Only shorten after linking nested expressions. Preserve the entire
+    # selector and the original argument text as evidence for the fixed prefix.
+    for row in report["occurrences"]:
+        path = row.get("path")
+        if path and "[*]" in path:
+            prefix = array_prefix(decode_selector(path) or ())
+            if prefix is not None:
+                row["selector_path"] = path
+                row["path"] = render_path(prefix) if prefix else None
     report["tables"] = sorted(tables)
     return report

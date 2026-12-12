@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from bisect import bisect_left
 from pathlib import Path
 
 STATUSES = {"KEEP", "PRUNE", "UNKNOWN"}
@@ -9,6 +10,12 @@ DECISIVE = {"KEEP", "PRUNE"}
 SCOPE = "ALL_TASK_OUTPUTS"
 EXPLICIT_RUN = re.compile(r"explicit-\d+\.json\Z")
 DIGEST = re.compile(r"[0-9a-fA-F]{64}\Z")
+WHOLE_READS = {"whole_output", "whole_with_default", "whole_usage"}
+INVALID_PATHS = {"NEGATIVE_ARRAY_INDEX_UNVERIFIED", "DOTTED_ARRAY_INDEX_UNVERIFIED",
+                 "INVALID_CANDIDATE_PATH"}
+UNRESOLVED_BINDINGS = {"SOURCE_BINDING_UNRESOLVED", "OUTPUT_SLOT_UNRESOLVED",
+                       "OUTPUT_STATEMENT_UNSUPPORTED", "SUBQUERY_SOURCE_UNRESOLVED",
+                       "OPAQUE_STAR_ARGUMENT"}
 
 
 def _unique_fields(items):
@@ -179,28 +186,96 @@ def plan_diff(assessment, baseline, *, column=None, gated_baseline=None):
             "rows": rows, "by_column": by_column}
 
 
-def checked_claim(row, entry, context, checks, sites, *, separate_material=False):
+def _covers(item, site):
+    start = item.get("verified_start")
+    span = site.get("call_span") or site
+    return (start is not None and type(span.get("start")) is int and type(span.get("end")) is int
+            and start <= span["start"] < span["end"] <= start + len(item["snippet"])
+            and (site.get("kind") != "column_token" or item["snippet"].strip() != site["sql"]))
+
+
+def unique_gaps(gaps):
+    """Coalesce repeated reports of the same blocker, preserving source order."""
+    return list({tuple(sorted(gap.items())): gap for gap in gaps}.values())
+
+
+def missing_consumers(column, sites, evidence):
+    """Require separately sourced exclusions at each original consumer.
+
+    Opaque facts and column tokens share the original argument offset. Retain
+    the more specific call span for matching, but keep separate argument IDs
+    even for repeated calls on the same line. A replay's SQL text is not a
+    consumer-specific citation. Use the verified snippet for that purpose.
+    """
+    consumers, inputs, occurrences, gaps = {}, {}, {}, []
+    for site in sites:
+        kind = site.get("kind")
+        key = site.get("start"), site.get("end")
+        if kind == "table_input":
+            inputs[key] = site
+        if site.get("column") != column:
+            if ((site.get("column") or "").casefold() == column.casefold()
+                    and kind in WHOLE_READS | {"opaque", "column_token"}):
+                gaps.append({"kind": "column_case_unresolved", "column": site["column"],
+                             "start": site.get("start"), "line": site.get("line")})
+            continue
+        if kind in WHOLE_READS:
+            gaps.append({"kind": kind, "line": site.get("line")})
+        elif kind == "opaque":
+            consumers[key] = site
+        elif kind == "column_token":
+            consumers.setdefault(key, site)
+        elif site.get("path"):
+            occurrences[key] = site
+    # Many extraction records refer to the same token. Retain any bound call
+    # that has no corresponding token (e.g. ownership recovered by the engine).
+    tokens = sorted(consumers)
+    for (start, end), site in occurrences.items():
+        i = bisect_left(tokens, (start,))
+        if i == len(tokens) or tokens[i][1] > end:
+            consumers[start, end] = site
+    required = consumers or inputs
+    if not required:
+        return gaps or [{"kind": "no_bound_consumer"}]
+    covered = set()
+    positions = sorted(required)
+    for item in evidence:
+        # An optional argument offset disambiguates f(t.j,t.j). The snippet
+        # still has to cover the call in the original SQL.
+        start = item.get("verified_start")
+        if start is None:
+            continue
+        first = bisect_left(positions, (start,))
+        end = bisect_left(positions, (start + len(item["snippet"]),))
+        hits = [pos for pos in positions[first:end] if _covers(item, required[pos])
+                and ("consumer_start" not in item or (type(item["consumer_start"]) is int
+                                                      and item["consumer_start"] == pos[0]))]
+        if len(hits) == 1:
+            covered.add(hits[0])
+    for pos, site in required.items():
+        if pos not in covered:
+            gaps.append({k: site[k] for k in ("kind", "function", "line", "start", "end", "scope")
+                         if k in site})
+    return gaps
+
+
+def checked_claim(row, entry, context, checks, sites, *, separate_material=False, gaps=None):
     """Match an independently reviewed final decision to this source, input and SQL anchor."""
     prediction = row["agent_status"]
     if prediction not in DECISIVE or not entry.get("allow_agent_review"):
         return None
     key = row["column"], row["path"]
-    def covers(item, site):
-        start=item.get("verified_start")
-        span=site.get("call_span") or site
-        return (start is not None and type(span.get("start")) is int and type(span.get("end")) is int
-                and start<=span["start"]<span["end"]<=start+len(item["snippet"]))
-
     local_sites = [site for site in sites if site.get("column")==key[0] and
                    (site.get("kind") in {"opaque","column_token"} or site.get("path")==key[1])]
     relations = [site for site in sites if site.get("kind")=="table_input"]
     covers_all_inputs = (prediction=="PRUNE" and not local_sites and bool(relations)
-                         and all(any(covers(e,r) for e in row["evidence"]) for r in relations))
+                         and all(any(_covers(e,r) for e in row["evidence"]) for r in relations))
     def anchored(item):
-        return (any(covers(item,site) and (site.get("kind")!="column_token" or
-                    item["snippet"].strip()!=site["sql"]) for site in local_sites)
-                or (covers_all_inputs and any(covers(item,r) for r in relations)))
-    anchors = {item["line"] for item in row["evidence"] if anchored(item)}
+        return (any(_covers(item, site) for site in local_sites)
+                or (covers_all_inputs and any(_covers(item, r) for r in relations)))
+    citations = [(i, item) for i, item in enumerate(row["evidence"])
+                 if (not separate_material or "probe_sql" not in item) and anchored(item)]
+    anchors = {item["line"] for _, item in citations}
     if not anchors:
         return None
     matches = [(f"checks.json#/{i}", check) for i, check in enumerate(checks) if check.get("bucket") == "已取得"
@@ -209,19 +284,43 @@ def checked_claim(row, entry, context, checks, sites, *, separate_material=False
                and check.get("basis") in {"output_or_control", "all_consumers"}
                and check.get("decision") in DECISIVE and type(check.get("line")) is int
                and check["line"] in anchors]
-    for i,site in enumerate(row["evidence"]):
-        if site.get("basis") and anchored(site) and (not separate_material or "probe_sql" not in site):
+    proof = []
+    if prediction == "PRUNE":
+        # A line-only check can select one unique citation, never all calls
+        # on that line. For ambiguous lines align checks.start to evidence.start.
+        aligned_matches = []
+        for ref, check in matches:
+            if check["basis"] != "all_consumers":
+                continue
+            aligned = [e for _, e in citations if e["line"] == check["line"]
+                       and ("start" not in check or (type(check["start"]) is int
+                                                     and check["start"] == e["verified_start"]))]
+            if len(aligned) == 1:
+                proof.append(aligned[0])
+                aligned_matches.append((ref, check))
+        matches = aligned_matches
+    for i,site in citations:
+        if site.get("basis"):
             ref = row.get("claim_ref") or f"assessment-frozen.json#/claims/{row['claim_index']}"
             matches.append((f"{ref}/evidence/{i}",
                             {"decision":prediction,"basis":site["basis"],"finding":row["reason"],
                              "source":site["source"]}))
+            if site["basis"] == "all_consumers":
+                proof.append(site)
+    required = "output_or_control" if prediction == "KEEP" else "all_consumers"
+    if prediction == "PRUNE":
+        missing = missing_consumers(key[0], sites, proof)
+        if missing:
+            if gaps is not None:
+                gaps.extend(missing)
+            return None
     if {check["decision"] for _, check in matches} != {prediction}:
         return None
-    required = "output_or_control" if prediction == "KEEP" else "all_consumers"
     return next(((ref,check) for ref,check in matches if check["basis"] == required), None)
 
 
-def resolve_comparisons(diff, final_entries, *, context=None, checks=(), sites=(), probes=None):
+def resolve_comparisons(diff, final_entries, *, context=None, checks=(), sites=(), probes=None,
+                        allow_local_recovery=False):
     """Verify predictions only against the checker's final, gated decisions.
 
     The engine record must point back into the current run. A difference
@@ -249,12 +348,32 @@ def resolve_comparisons(diff, final_entries, *, context=None, checks=(), sites=(
         prediction = row["agent_status"]
         independent = None
         probe = (probes or {}).get((row["column"], row["path"]))
+        consumer_gaps = list(probe.get("consumer_gaps", ())) if probe else []
+        # Local substitutions and self-attested exclusions must preserve a
+        # definite original KEEP or a proven whole-column dependency.
+        prune_candidate = (prediction == "PRUNE" or (probe and probe["status"] == "PRUNE"))
+        if prune_candidate and decision != "PRUNE":
+            if not has_record and not allow_local_recovery:
+                consumer_gaps.append({"kind": "engine_record_missing"})
+            if "KEEP" in (raw, row["baseline_status"]):
+                consumer_gaps.append({"kind": "engine_keep"})
+            if INVALID_PATHS.intersection(entry.get("gaps", ())):
+                consumer_gaps.append({"kind": "invalid_candidate_path"})
+            if UNRESOLVED_BINDINGS.intersection(entry.get("gaps", ())):
+                consumer_gaps.append({"kind": "source_binding_unresolved"})
+            consumer_gaps.extend({"kind": s["kind"], "line": s.get("line")} for s in sites
+                                 if s.get("column") == row["column"] and s.get("kind") in WHOLE_READS)
+            if any(check.get("bucket") == "已取得" and check.get("context_sha256") == context
+                   and (check.get("column"), check.get("path")) == (row["column"], row["path"])
+                   and check.get("decision") == "KEEP" for check in checks):
+                consumer_gaps.append({"kind": "conflicting_keep"})
         local_source = None
         if engine_conflict:
             verdict, outcome = "UNRESOLVED", "基线与同输入显式复核给出相反的确定结论，需要核对运行和依赖证据"
         elif prediction is None:
             verdict, outcome = "NO_AGENT_CLAIM", "Agent 未提出该项。保留引擎复核结果"
         elif (probe and probe["status"] in DECISIVE
+              and (probe["status"] != "PRUNE" or not consumer_gaps)
               and (not probe["binding_only"] or probe["status"]==prediction)
               and (probe["full_replay"] and decision!=probe["status"] or
                    decision=="UNKNOWN" and row["baseline_effective_status"] not in DECISIVE - {probe["status"]})):
@@ -272,14 +391,16 @@ def resolve_comparisons(diff, final_entries, *, context=None, checks=(), sites=(
                                 "decision_source":verdict}
         elif (decision == "UNKNOWN" and (explicit or entry.get("attempted_run"))
               and raw in (None,"UNKNOWN")
+              and (prediction != "PRUNE" or not consumer_gaps)
               and (not probe or probe["status"]=="UNKNOWN")
               and row["baseline_effective_status"] not in (DECISIVE - {prediction})
               and (independent := checked_claim(row, entry, context, checks, sites,
-                                                separate_material=bool(probe))) is not None):
+                                                separate_material=bool(probe), gaps=consumer_gaps)) is not None):
             decision = prediction
             verdict, outcome = "AGENT_EVIDENCE", independent[1]["finding"]
         elif decision == "UNKNOWN":
-            verdict, outcome = "UNRESOLVED", "缺少同范围的确定引擎结论或显式复核记录"
+            verdict, outcome = "UNRESOLVED", ("存在未排除的消费或冲突证据，详见 consumer_gaps" if consumer_gaps
+                                              else "缺少同范围的确定引擎结论或显式复核记录")
         elif prediction == "UNKNOWN":
             verdict, outcome = "NO_AGENT_CLAIM", "Agent 原判待确认，本次引擎已有确定结论"
         elif prediction == decision:
@@ -287,6 +408,7 @@ def resolve_comparisons(diff, final_entries, *, context=None, checks=(), sites=(
         else:
             verdict, outcome = "REFUTED", "同范围引擎判定与 Agent 剪枝预判相反"
         results.append({**row, "engine_status": raw, "final_status": decision, "verdict": verdict,
+                        **({"consumer_gaps":unique_gaps(consumer_gaps)} if consumer_gaps else {}),
                         **(local_source or {}), **({"local_refs":probe["refs"]} if probe else {}),
                         **({"decision_ref":independent[0], "evidence_source":independent[1]["source"],
                             "decision_source":"AGENT_EVIDENCE"} if independent else {}),

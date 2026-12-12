@@ -26,6 +26,7 @@ REASONS = {
     "user_udf_field_usage": "按函数读键声明保留",
 }
 GAPS = {
+    "CONSUMER_COVERAGE_INCOMPLETE": "核对未覆盖的消费者或冲突依据，见 comparison.json 的 consumer_gaps",
     "WHOLE_UDF_UNRESOLVED": "补充同版本函数对该实参的处理",
     "SQL_VALUE_DEPENDENCY_UNVERIFIED": "核对提取值如何传到最终输出或控制条件",
     "SOURCE_BINDING_UNRESOLVED": "核对关系实例和源列的绑定",
@@ -125,6 +126,10 @@ def render(review):
                  len(entries), counts["KEEP"], counts["PRUNE"], counts["UNKNOWN"], whole_count, opaque_count),
              "- 当前缺口：" + _cell(summary_gap) + "。", "",
              "## 用户指定项"]
+    if "review_health" in review:
+        lines.insert(-2, f"- 预检 {review['preflight_health']}，引擎 {review['engine_health']}，"
+                         f"本轮交付 {review['review_health']}。"
+                         + ("已通过局部复核恢复本轮请求。" if review["local_recovery"] else ""))
     if review.get("mode")=="ENGINE_ONLY":
         lines.insert(-2, "- 本次为引擎单方诊断。")
     if review.get("other_table_reads"):

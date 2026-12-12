@@ -850,19 +850,75 @@ class Analysis:
         return columns
 
     def table_may_have_column(self, table, name):
+        if table.alias_column_names:
+            return name in {column.lower() for column in table.alias_column_names}
         columns = self.declared_columns(table)
         return columns is None or name in columns
+
+    @staticmethod
+    def _reference_columns(scope, alias):
+        if isinstance(scope.expression, exp.UDTF):
+            scope = scope.parent
+        ref = scope.selected_sources.get(alias, (None,))[0] if scope is not None else None
+        return [s.lower() for s in ref.alias_column_names] if isinstance(ref, exp.Table) else []
+
+    def _producer_name(self, scope, alias, producer, name):
+        """A CTE's exported name and the referencing occurrence's name may differ."""
+        visible = self._reference_columns(scope, alias)
+        if not visible:
+            return name
+        items = producer.expression.selects
+        original = ([s.lower() for s in producer.outer_columns] if producer.outer_columns
+                    else [item.alias_or_name.lower() for item in items])
+        if (producer in self.open_scopes or len(items) != len(visible) or len(original) != len(visible)
+                or len(set(visible)) != len(visible) or name not in visible
+                or any(item.is_star or isinstance(item, exp.Aliases) for item in items)):
+            return None
+        mapped = original[visible.index(name)]
+        return mapped if mapped and original.count(mapped) == 1 else None
+
+    def _declared_order(self, table):
+        source = ".".join(p.name for p in table.parts)
+        declaration = self.declarations.get(source)
+        if (self.dialect != "spark" or not declaration or not isinstance(table.this, exp.Identifier)
+                or not all(re.fullmatch(r"[A-Za-z_]\w*", p.name, re.ASCII) for p in table.parts)
+                or sum(key.lower() == source.lower() for key in (*self.declarations, *self.ignored_schemas)) != 1):
+            return ()
+        order = declared_input_order(self.ordered_star_receipts.get(source), declaration[1]["version"], declaration[0])
+        if not order:
+            return ()
+        self.applied_schemas[source] = declaration[1]
+        return [Origin(source, column) for column in order]
+
+    def _physical_alias_value(self, table, name):
+        aliases = [item.lower() for item in table.alias_column_names]
+        if (not all(re.fullmatch(r"[a-z_]\w*", s, re.ASCII) for s in aliases)
+                or len(set(aliases)) != len(aliases) or name not in aliases):
+            return None
+        order = self._declared_order(table)
+        if len(order) != len(aliases):
+            return None
+        origin = order[aliases.index(name)]
+        # The SQL token names an alias, not the physical endpoint. Do not
+        # mint the direct SQL_NAMED_RELATION_COLUMN witness for this read.
+        return Value((origin,), kind="WHOLE_RAW", exact=origin)
 
     def column_candidates(self, node, scope, outputs):
         sources = self.relations(scope)
         name = node.name.lower()
         if node.table:
             return [alias for alias in sources if alias.lower() == node.table.lower()]
-        return [
-            alias for alias, src in sources.items()
-            if (self.table_may_have_column(src, name) if isinstance(src, exp.Table)
-                else name in outputs.get(src, {}) or src in self.open_scopes)
-        ]
+        candidates = []
+        for alias, src in sources.items():
+            if isinstance(src, exp.Table):
+                visible = self.table_may_have_column(src, name)
+            elif aliases := self._reference_columns(scope, alias):
+                visible = name in aliases
+            else:
+                visible = name in outputs.get(src, {}) or src in self.open_scopes
+            if visible:
+                candidates.append(alias)
+        return candidates
 
     def resolve(self, node, scope, outputs, clause):
         name = node.name.lower()
@@ -873,7 +929,7 @@ class Analysis:
             return Value(kind="UNKNOWN")
         src = self.relations(scope)[candidates[0]]
         if isinstance(src, exp.Table):
-            if src.alias_column_names or not isinstance(src.this, exp.Identifier):
+            if not isinstance(src.this, exp.Identifier):
                 self.unknown("UNSUPPORTED_SOURCE", node, clause)
                 return Value(kind="UNKNOWN")
             if node.db and (node.db.lower(), node.catalog.lower()) != (
@@ -883,6 +939,12 @@ class Analysis:
                 return Value(kind="UNKNOWN")
             # Qualification selects a relation, but does not prove that the
             # column exists when its complete declaration explicitly excludes it.
+            if src.alias_column_names:
+                value = self._physical_alias_value(src, name)
+                if value is None:
+                    self.unknown("UNSUPPORTED_SOURCE", node, clause)
+                    return Value(kind="UNKNOWN")
+                return value
             if node.table and not self.table_may_have_column(src, name):
                 self.unknown("UNBOUND_COLUMN", node, clause)
                 return Value(kind="UNKNOWN")
@@ -900,6 +962,7 @@ class Analysis:
         if node.db or node.catalog:
             self.unknown("UNBOUND_COLUMN", node, clause)
             return Value(kind="UNKNOWN")
+        name = self._producer_name(scope, candidates[0], src, name)
         value = outputs.get(src, {}).get(name)
         if name in self.unresolved_star_outputs.get(src, ()):
             return Value(kind='UNKNOWN')
@@ -918,8 +981,9 @@ class Analysis:
                 self.ordered_star_references[id(node)] = {**binding, "column_position": position}
             self.on_column_binding(node, scope, clause, binding)
             return value
-        names = [item.alias_or_name.lower() for item in src.expression.selects]
-        if names.count(name) == 1:
+        names = ([s.lower() for s in src.outer_columns] if src.outer_columns
+                 else [item.alias_or_name.lower() for item in src.expression.selects])
+        if names.count(name) == 1 and not (src.outer_columns and any(p.is_star for p in src.expression.selects)):
             producer = {"statement": self.statement, "scope": self.scope_ids[src],
                         "slot": names.index(name) + 1}
             if any(all(mapping.get(k) == v for k, v in producer.items()) for mapping in self.mappings):
@@ -1595,7 +1659,8 @@ class Analysis:
         producer = self.relations(scope)[candidates[0]]
         if not isinstance(producer, Scope) or producer in self.open_scopes:
             return
-        port = self.rank_slots.get(producer, {}).get(column.name.lower())
+        name = self._producer_name(scope, candidates[0], producer, column.name.lower())
+        port = self.rank_slots.get(producer, {}).get(name)
         if port is not None:
             self.row_selections.append({
                 "kind": "ROW_NUMBER_EQ_ONE", "role": "RELATIONAL", "clause": "WHERE",
@@ -1701,8 +1766,46 @@ class Analysis:
                     "source": source, "version": receipt["version"], "catalog_verified": False}
         return slots
 
+    def _renamed_star(self, scope, outputs, scope_id):
+        """Only forward a plain single-source star with a witnessed positional layout."""
+        query = scope.expression
+        names = scope.outer_columns
+        if (not names or len({n.lower() for n in names}) != len(names)
+                or len(query.selects) != 1 or not query.selects[0].is_star
+                or not only_projection_args(query, {"expressions", "from_"})
+                or len(scope.selected_sources) != 1):
+            return None
+        item = query.selects[0]
+        alias, (ref, source) = next(iter(scope.selected_sources.items()))
+        star = item.this if isinstance(item, exp.Column) else item
+        if (not isinstance(star, exp.Star) or any(star.args.values())
+                or not isinstance(ref, exp.Table) or not only_projection_args(ref, {"this", "alias", "db", "catalog"})
+                or (isinstance(item, exp.Column) and (item.table.lower() != alias.lower() or item.db or item.catalog))
+                or (ref.alias_column_names and len(ref.alias_column_names) != len(names))):
+            return None
+        if isinstance(source, exp.Table):
+            values = [Value((origin,), kind="WHOLE_RAW", exact=origin) for origin in self._declared_order(source)]
+        elif isinstance(source.expression, exp.Select) and source not in self.open_scopes:
+            items = source.expression.selects
+            original = source.outer_columns or [p.alias_or_name for p in items]
+            if (len(original) != len(items) or len(outputs.get(source, {})) != len(original)
+                    or any(p.is_star or isinstance(p, exp.Aliases) for p in items)):
+                return None
+            values = [outputs[source].get(n.lower()) for n in original]
+        else:
+            return None
+        if len(names) != len(values) or any(v is None for v in values):
+            return None
+        for slot, (name, value) in enumerate(zip(names, values), 1):
+            self.mapping(scope_id, False, None, slot, name, star, value, projection_site=True)
+        return {name.lower(): value for name, value in zip(names, values)}
+
     def select(self, scope, outputs, scope_id, root, target, *, anonymous_root_label=None):
         node = scope.expression
+        if not root and scope.outer_columns:
+            renamed = self._renamed_star(scope, outputs, scope_id)
+            if renamed is not None:
+                return renamed
         if (target is None and (not root or self.allow_root_ordered_star)
                 and any(self.ordered_star_receipts.values()) and any(i.is_star for i in node.selects)):
             ordered = self.select_declared_ordered_star(scope, outputs, scope_id, root)
@@ -2010,7 +2113,7 @@ class Analysis:
             return None
         producer_scope = self.scope_ids.get(producer)
         slots = self.cte_slots.get(producer, {})
-        slot_info = slots.get(node.name.lower())
+        slot_info = slots.get(self._producer_name(scope, candidates[0], producer, node.name.lower()))
         position = self.evidence(node)["position"]
         if producer_scope is None or slot_info is None or position is None:
             return None
@@ -2186,7 +2289,8 @@ class Analysis:
         if len(candidates) != 1:
             return None
         producer = self.relations(scope)[candidates[0]]
-        if not isinstance(producer, exp.Table) or not isinstance(producer.this, exp.Identifier):
+        if (not isinstance(producer, exp.Table) or not isinstance(producer.this, exp.Identifier)
+                or producer.alias_column_names):
             return None
         # A SQL relation token is an observed endpoint, not a catalog binding.
         return "SQL_NAMED_RELATION_COLUMN"

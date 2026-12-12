@@ -210,6 +210,7 @@ _INCOMPLETE_REASON = "没有完整追清最终结果的来源，不能确认可�
 
 _GAP_FROM_EVIDENCE = {
     "dynamic_json_key": "DYNAMIC_PATH",
+    "opaque_star_argument": "OPAQUE_STAR_ARGUMENT",
     "wildcard_result_shape": "JSON_SHAPE_UNVERIFIED",
     "json_text_coercion": "JSON_SHAPE_UNVERIFIED",
     "json_conversion": "JSON_SHAPE_UNVERIFIED",

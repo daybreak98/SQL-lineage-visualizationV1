@@ -4,6 +4,7 @@ from hashlib import sha256
 import re
 
 from app.services.subfield_result_parser import _LEXICAL
+from compare_agent import INVALID_PATHS, UNRESOLVED_BINDINGS, missing_consumers, unique_gaps
 from scan_sql import scan
 from sqlglot import Dialect, exp, parse
 from sqlglot.errors import SqlglotError
@@ -65,8 +66,25 @@ def expression_replay(sql, probe, item, col, sites, dialect):
     if not probe.startswith(sql[:start]) or not probe.endswith(sql[end:]):
         return False
     replacement = probe[start:len(probe)-(len(sql)-end)]
+    # Identical suffix bytes may now be inside a comment or a quoted string.
+    # The original tokens outside the replacement must survive at the same
+    # positions relative to the prefix and suffix.
+    reader = Dialect.get_or_raise(dialect)
+    def outside_tokens(text, stop):
+        result = []
+        for token in reader.tokenize(text):
+            if start <= token.start and token.end < stop:
+                continue
+            if token.start < stop and token.end >= start:
+                return None
+            offset = 0 if token.end < start else end - stop
+            result.append((token.token_type, token.text, token.start + offset, token.end + offset))
+        return result
     try:
         trees = parse("SELECT " + replacement, read=dialect)
+        original = outside_tokens(sql, end)
+        if original is None or original != outside_tokens(probe, start + len(replacement)):
+            return False
     except (SqlglotError, ValueError, RecursionError):
         return False
     return (len(trees)==1 and type(trees[0]) is exp.Select and len(trees[0].expressions)==1
@@ -128,6 +146,7 @@ def verify_probes(assessment, sql, table, dialect, schemas, original_sites, invo
         return {}
     records = []
     by_key = defaultdict(list)
+    recovered_sites = defaultdict(list)
     lexical = [(m.start(), m.end()) for m in _LEXICAL.finditer(sql)]
     for n, (probe, requests) in enumerate(grouped.items(), 1):
         name = f"local-{n:03d}"
@@ -167,14 +186,29 @@ def verify_probes(assessment, sql, table, dialect, schemas, original_sites, invo
             replayed = bool(not span and original_binding and
                             expression_replay(sql, probe, item, col, original_sites, dialect))
             linked = bool(on_table and bound and (span or original_binding))
+            # A damaged export wrapper can hide the task's original bindings.
+            # Map only verbatim SQLGlot tokens back to their original offsets.
+            # Reconstructed expressions must use the original call's anchors.
+            if verifier == "sqlglot" and linked and span and status == "UNKNOWN":
+                offset = span[0]
+                prefix_lines = sql.count("\n", 0, offset)
+                recovered_sites[col, path].extend(
+                    dict(s, start=s["start"] + offset, end=s["end"] + offset, line=s["line"] + prefix_lines)
+                    for s in anchors if (s.get("column") or "").casefold() == col.casefold())
+                for fact in result.get(col, {}).get("column_evidence", []):
+                    if fact.get("kind") in {"WHOLE_OUTPUT", "WHOLE_VALUE_READ"} and fact["status"] == "KEEP":
+                        recovered_sites[col, path].append({"column": col, "kind": "whole_usage",
+                                                          "line": (fact.get("line") or 1) + prefix_lines})
             claim_ref = claim.get("claim_ref") or f"assessment-frozen.json#/claims/{ci}"
             record = {"column":col, "path":path, "line":item["line"], "linked":linked,
                       "original_span":span, "full_expression_replay":replayed, "verifier":verifier,
                       "sqlglot_source_sites":[s for s in anchors if s["column"] in (None,col)],
                       "engine_status":status, "run":name + ".json",
+                      "engine_gaps":raw[index].get("gaps", []) if index is not None else [],
                       "index":index, "sql_file":sql_file, "sql_sha256":sha256(probe.encode()).hexdigest(),
                       "basis":item.get("basis"), "source":item.get("source"),
                       "claim_index":ci,
+                      "evidence_index":ei,
                       "claim_ref":f"{claim_ref}/evidence/{ei}"}
             by_key[col, path].append(len(records))
             records.append(record)
@@ -184,7 +218,8 @@ def verify_probes(assessment, sql, table, dialect, schemas, original_sites, invo
         proven = [part for part in parts if part["linked"] and part["source"]]
         def supports(part, decision):
             return (part["engine_status"]==decision or
-                    (part["verifier"]=="sqlglot" and part["engine_status"] in (None,"UNKNOWN")
+                    (part["verifier"]=="sqlglot" and (part["engine_status"]=="UNKNOWN"
+                                                      or decision=="KEEP" and part["engine_status"] is None)
                      and any(s["column"]==col for s in part["sqlglot_source_sites"])))
         claim = assessment["claims"][parts[0]["claim_index"]]
         context = context_spans(claim)
@@ -198,6 +233,21 @@ def verify_probes(assessment, sql, table, dialect, schemas, original_sites, invo
         prune = [p for p in proven if supports(p,"PRUNE") and (p["basis"]=="all_consumers" or
                  (p["basis"]=="output_or_control" and p["engine_status"]=="PRUNE" and complete_scope([p])))]
         covered = complete_scope(prune)
+        missing = []
+        if covered and any(p["engine_status"] != "PRUNE" for p in prune):
+            # Full SQL text coverage alone proves nothing about how opaque
+            # calls use j. Require one verified contract per unresolved read.
+            proof = [claim["evidence"][p["evidence_index"]] for p in prune if p["engine_status"] != "PRUNE"]
+            excluded = [p["original_span"] for p in prune if p["engine_status"] == "PRUNE" and p["original_span"]]
+            sites = [s for s in (*original_sites, *recovered_sites[col, path])
+                     if not any(covers(span, s) for span in excluded)]
+            missing = missing_consumers(col, sites, proof)
+            if any(INVALID_PATHS.intersection(p["engine_gaps"]) for p in prune):
+                missing.append({"kind": "invalid_candidate_path"})
+            if any(UNRESOLVED_BINDINGS.intersection(p["engine_gaps"]) for p in prune):
+                missing.append({"kind": "source_binding_unresolved"})
+            missing = unique_gaps(missing)
+            covered = not missing
         if keep:
             status, support = "KEEP", keep
         elif covered and len(prune) == len(parts):
@@ -208,10 +258,13 @@ def verify_probes(assessment, sql, table, dialect, schemas, original_sites, invo
                         bool(keep and keep["engine_status"]!="KEEP"))
         refs = [f"local-probes.json#/{i}" for i in indices]
         decisions[col, path] = {"status":status, "refs":refs, "binding_only":binding_only,
+                                "consumer_gaps":missing,
                                 "full_replay":bool(support and support["full_expression_replay"] and not binding_only),
                                 "source":support["source"] if support else None,
                                 "decision_ref":support["claim_ref"] if support else None}
         for p in parts:
             p["all_consumers_covered"] = covered
+            if missing:
+                p["consumer_gaps"] = missing
     save(base / "local-probes.json", records)
     return decisions

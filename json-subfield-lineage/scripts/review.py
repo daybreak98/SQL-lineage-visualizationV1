@@ -22,6 +22,8 @@ from scan_sql import scan
 from compare_agent import load_assessment, merge_follow_up, plan_diff, resolve_comparisons
 from local_review import verify_probes
 from prepare_input import prepare_input, stable_hash
+from release_info import SQLGLOT_VERSION, VERSION
+from review_health import review_status, run_engine
 from sqlglot.errors import SqlglotError
 
 def save(path, value):
@@ -179,13 +181,17 @@ def build(a, base):
     input_evidence={name:sha256((base/name).read_bytes()).hexdigest()
                     for name in ("clean-manifest.json","source-attestation.json","parameters.json")
                     if (base/name).is_file()}
+    supplied_digest = stable_hash(sorted(supplied))
     context = stable_hash({"source_ref":intake["source_ref"],"input_evidence":input_evidence,
+                           "package_version":VERSION,"candidate_ref":a.candidate_ref,
+                           "supplied_keys_sha256":supplied_digest,
                            "params_ref":a.params_ref,"transform_ref":a.transform_ref,"original":original_hash,"sql":effective_hash,
                            "schema":schemas,"udf":attachments.get("macros.sql"),"schema_ref":a.schema_ref,
                            "udf_ref":a.udf_ref,"column":a.column,"paths":sorted(set(a.path)),
                            "candidates":attachments.get("candidates.json"),"dialect":a.dialect,
                            "table":a.table,"scope":"ALL_TASK_OUTPUTS"})
     request={"task_ref":intake["source_ref"],"table":a.table,"dialect":a.dialect,"scope":"ALL_TASK_OUTPUTS",
+             "package_version":VERSION,"supplied_keys_sha256":supplied_digest,
              "sql_sha256":effective_hash,"context_sha256":context,"requested_column":a.column,
              "requested_paths":list(a.path),"claims":[]}
     save(base/"assessment-request.json",request)
@@ -223,24 +229,10 @@ def build(a, base):
     def invoke(label, flags, sql_input=engine_input):
         result_name=label+".json"
         argv=["--sql",sql_input,"--table",a.table,"--dialect",a.dialect,"--no-ingest",*extra_flags,*flags,"--out",result_name,"--quiet"]
-        proc=subprocess.run([sys.executable,str(CLI/"run.py"),*argv],cwd=base,capture_output=True,text=True)
-        run={"file":result_name,"argv":argv,"returncode":proc.returncode,"stderr":proc.stderr}
+        run, columns = run_engine(CLI,base,argv,result_name,a.table,a.dialect,intake,sql_input==engine_input)
         runs.append(run)
-        f=base/result_name
-        if not f.exists():
-            gaps.append(f"{label} 未产生引擎结果（退出 {proc.returncode}）")
-            return {}
-        output=read_json(f)
-        if output.get("table")!=a.table or output.get("dialect")!=a.dialect or output.get("sqlglot")!="30.31.0":
-            raise ValueError("引擎结果身份或输入模式与请求不符")
-        run["engine_health"]=output.get("engine_health")
-        if proc.returncode not in (0,2) or output.get("engine_health")=="FAIL":
-            gaps.append(f"{label} 运行失败（退出 {proc.returncode}）")
-            return {}
-        for col, item in output.get("columns",{}).items():
-            if "error" in item:
-                gaps.append(f"{col} 列分析失败：{item['error']}")
-        return output.get("columns",{})
+        gaps.extend(f"{label} {message}" for message in run["errors"])
+        return columns
 
     def collect(results, label):
         for col, item in results.items():
@@ -299,14 +291,25 @@ def build(a, base):
     if unbound:
         gaps.append("部分取键表达式的源列待核对，见 scan.json")
     source_present = a.table.casefold() in {rel.casefold() for rel in audit["tables"]}
+    whole_reads = {f["column"].casefold() for f in facts["facts"]
+                   if f["kind"] in ("whole_output", "whole_with_default", "whole_usage")}
+    keep_checks = {(r["column"].casefold(), r["path"]) for r in checks_log
+                   if r["bucket"] == "已取得" and r.get("decision") == "KEEP"
+                   and r.get("basis") == "output_or_control" and r.get("context_sha256") == context
+                   and isinstance(r.get("column"), str) and isinstance(r.get("path"), str)
+                   and type(r.get("line")) is int and r["line"] > 0}
 
     def gate(key, raw):
         col,path=key
         initial=raw.get("status")
-        local=list(hard) if initial=="PRUNE" and intake["engine_health"]!="OK" else []
+        local=list(hard) if initial=="PRUNE" else []
         if initial in ("KEEP","PRUNE") and structural_template:
             local.append("存在可能改变取键或 SQL 结构的模板")
         if initial=="PRUNE":
+            if (col.casefold(), path) in keep_checks:
+                local.append("当前任务同一键有独立保留依据，请对照 checks.json 核对冲突")
+            if col.casefold() in whole_reads:
+                local.append("已定位同列的整值依赖，请核对逐键排除结论")
             catalogued = any(source != "用户点名" for source in supplied.get(key, ()))
             if col not in bound and not catalogued:
                 local.append("缺少目标列归属或可核验的表结构")
@@ -334,13 +337,17 @@ def build(a, base):
             baseline=observations.get((row["column"],row["path"]))
             row["baseline_run"]=baseline[1] if baseline else None
             row["baseline_index"]=baseline[2] if baseline else None
-    save(base/"difference-plan.json",diff)
     checks=defaultdict(list)
+    differences = {col:set(paths) for col,paths in diff["by_column"].items()}
     for key in origins:
         match=observations.get(key)
-        difference = key[1] in diff["by_column"].get(key[0],[])
-        if difference or not match or (assessment is None and (key in supplied or "NO_KEY_INVENTORY" in (match[0].get("gaps") or []))):
+        difference = key[1] in differences.get(key[0], ())
+        # Keep UNKNOWN agreement in statistics, but still resolve that key explicitly.
+        if (difference or not match or match[0].get("status")=="UNKNOWN"
+                or (assessment is None and key in supplied)):
             checks[key[0]].append(key[1])
+    diff["explicit_checks"]=dict(checks)
+    save(base/"difference-plan.json",diff)
     if checks:
         save(base/"explicit-paths.json",dict(checks))
         label="explicit-001"
@@ -356,6 +363,7 @@ def build(a, base):
         gaps.append("尚未发现已绑定的逐键读取。请核对目标 JSON 列及整列消费")
 
     entries=[]
+    checked = {col:set(paths) for col,paths in checks.items()}
     for col,path in origins:
         raw,run,index=observations.get((col,path),({},None,None))
         status,local=gate((col,path),raw)
@@ -365,9 +373,9 @@ def build(a, base):
                "occurrence_ids":[p["id"] for p in point_index.get((col,path),())],
                "path_source":"、".join(unique(origins[(col,path)])),"run":run,"index":index}
         entry["evidence"]=[dict(e,original_line=original_line(e.get("line"))) for e in entry["evidence"]]
-        if path in checks.get(col, ()):
+        if path in checked.get(col, ()):
             entry["attempted_run"]="explicit-001.json"
-        entry["allow_agent_review"]=bool(source_present and not structural_template and not hard
+        entry["allow_agent_review"]=bool(source_present and not structural_template and not hard and raw
                                          and (col in bound or (col,path) in supplied))
         entries.append(entry)
     verified_facts=[f for f in facts["facts"] if not a.column or f["column"]==a.column]
@@ -375,9 +383,14 @@ def build(a, base):
         f["kind"] == "opaque" and f.get("function","").casefold() in expanded_macros)]
     if hard or structural_template:
         verified_facts=[]
-    sites=[*points,*verified_facts,*audit["source_anchors"]]
+    # Keep the exact spelling of each neighbouring column. A case variant
+    # may block an absence claim without becoming a positive source witness.
+    variants = [f for f in facts["facts"] if a.column and not hard and not structural_template
+                and f["column"] != a.column and f["column"].casefold() == a.column.casefold()]
+    sites=[*points,*verified_facts,*variants,*audit["source_anchors"]]
     probes=verify_probes(assessment,sql,a.table,a.dialect,schemas,sites,invoke,save,base) if assessment else {}
-    comparisons=resolve_comparisons(diff,entries,context=context,checks=checks_log,sites=sites,probes=probes)
+    comparisons=resolve_comparisons(diff,entries,context=context,checks=checks_log,sites=sites,probes=probes,
+                                    allow_local_recovery=bool(intake["blocked"] and not any(r["errors"] for r in runs)))
     by_key={(e["column"],e["path"]):e for e in entries}
     for row in comparisons:
         if row["engine_conflict"]:
@@ -391,14 +404,21 @@ def build(a, base):
                      engine_gaps=e["gaps"], gaps=[])
         if row.get("local_refs"):
             by_key[(row["column"],row["path"])]["local_refs"]=row["local_refs"]
+        if row.get("consumer_gaps"):
+            entry=by_key[(row["column"],row["path"])]
+            entry["consumer_gaps"]=row["consumer_gaps"]
+            if entry["status"]=="UNKNOWN":
+                entry["gaps"].append("CONSUMER_COVERAGE_INCOMPLETE")
     save(base/"comparison.json",comparisons)
     skipped_carriers=[col for col,data in auto.items() if data.get("candidate_coverage",{}).get("omitted_reparse_carriers")]
     if skipped_carriers:
-        gaps.append("部分额外的二次解析载体候选未枚举："+"、".join(skipped_carriers))
+        gaps.append("部分额外候选未枚举，请核对再解析、数组与函数输入所在列 "+"、".join(skipped_carriers))
     table_sites=defaultdict(set)
     for p in audit["occurrences"]:
         if p.get("source") and p.get("column") and p.get("path"):
             table_sites[p["source"]].add((p["statement"],p["start"],p["slot"]))
+    engine_health, review_health, recovered = review_status(
+        intake, runs, entries, bool(hard or skipped_carriers or (not origins and runs[0]["returncode"]==2)))
     review={"other_table_reads":{name:len(sites) for name,sites in sorted(table_sites.items())
                                  if name.casefold()!=a.table.casefold()},
             "native_column_evidence":column_evidence,"extra_carriers_omitted":skipped_carriers,"table":a.table,"dialect":a.dialect,"source_ref":intake["source_ref"],"sql_sha256":effective_hash,
@@ -406,16 +426,22 @@ def build(a, base):
             "paths_requested":unique(a.path),"entries":entries,"occurrences":points,"column_facts":verified_facts,
             "gaps":unique(gaps),"runs":runs,"unbound":unbound,"checks":checks_log,
             "mode":"DUAL_REVIEW" if assessment is not None else "ENGINE_ONLY","comparison":comparisons,
-            "engine_health":intake["engine_health"],"context_sha256":context}
+            "preflight_health":intake["engine_health"],"engine_health":engine_health,
+            "review_health":review_health,"local_recovery":recovered,"package_version":VERSION,
+            "supplied_keys_sha256":supplied_digest,"context_sha256":context}
     provenance={"table":a.table,"dialect":a.dialect,"source_ref":review["source_ref"],"sql_sha256":effective_hash,
                 "original_sha256":original_hash,"engine_input":engine_input,
                 "engine_input_sha256":sha256((base/engine_input).read_bytes()).hexdigest(),
                 "transform_ref":a.transform_ref,"params_ref":a.params_ref,"schema_ref":a.schema_ref,"udf_ref":a.udf_ref,
                 "candidate_ref":a.candidate_ref,"attachment_sha256":attachments,
-                "sqlglot":"30.31.0","scope":"单任务此份 SQL 中引擎覆盖的产出","runs":runs}
+                "sqlglot":SQLGLOT_VERSION,"package_version":VERSION,"context_sha256":context,
+                "supplied_keys_sha256":supplied_digest,"scope":"单任务此份 SQL 中引擎覆盖的产出","runs":runs}
     save(base/"provenance.json",provenance)
     save(base/"agent-review.json",review)
     (base/"report.md").write_text(render(review),encoding="utf-8")
+    if any(run["errors"] for run in runs):
+        (base/"status.txt").write_text("ENGINE_RUN_INCOMPLETE\n"+"\n".join(gaps)+"\n",encoding="utf-8")
+        return 2,"report.md"
     if intake["blocked"]:
         (base/"status.txt").write_text("LOCAL_REVIEW_COMPLETED\n",encoding="utf-8")
     return 0,"report.md"
@@ -439,11 +465,15 @@ def main():
                 code, result=build(task,directory)
                 rc=max(code,rc)
                 counts=None
+                health=None
                 if (directory/"agent-review.json").is_file():
+                    report=read_json(directory/"agent-review.json")
+                    health=report["review_health"]
                     counts={state:0 for state in ("KEEP","PRUNE","UNKNOWN")}
-                    for entry in read_json(directory/"agent-review.json")["entries"]:
+                    for entry in report["entries"]:
                         counts[entry["status"]]+=1
-                rows.append({"table":table,"exit_code":code,"result":f"{directory.name}/{result}","counts":counts})
+                rows.append({"table":table,"exit_code":code,"result":f"{directory.name}/{result}",
+                             "review_health":health,"counts":counts})
             save(temp/"tables.json",rows)
             links=["# 多源表评审",""]+[f"- [{row['table']}]({row['result']})  "+(
                 ", ".join(f"{k} {v}" for k,v in row["counts"].items()) if row["counts"] is not None

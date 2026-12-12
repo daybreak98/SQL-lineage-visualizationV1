@@ -226,6 +226,17 @@ def _result_query(statement):
 
 
 @dataclass(frozen=True)
+class _AliasReference:
+    """Visible names on one FROM reference. The shared CTE/view keeps its own names."""
+    source: Scope
+    outer_columns: tuple
+
+    @property
+    def expression(self):
+        return self.source.expression
+
+
+@dataclass(frozen=True)
 class _OutputSlot:
     name: str | None
     projection: exp.Expression
@@ -281,11 +292,90 @@ def _result_scopes(root):
     return scopes
 
 
+def _join_steps(query):
+    """Yield each JOIN with the visible inputs of its left and right operands.
+
+    SQLGlot stores joins inside an unaliased parenthesized group on its table
+    or wrapper. A SELECT or aliased group instead owns its own child scope.
+    Match Scope.references by node identity, not the spelling of an alias.
+    """
+    def visit(node):
+        if isinstance(node, exp.Select):
+            from_ = node.args.get("from_")
+            if from_ is None:
+                return []
+            left = yield from visit(from_.this)
+        elif (isinstance(node, exp.Subquery) and not node.alias and not node.args.get("pivots")
+              and not isinstance(node.this, exp.UNWRAPPED_QUERIES)):
+            left = yield from visit(node.this)
+        else:
+            left = [id(node if node.args.get("pivots") else node.unnest())]
+        for join in node.args.get("joins") or ():
+            right = yield from visit(join.this)
+            yield join, left, right
+            if not join.is_semi_or_anti_join:
+                left.extend(right)
+        return left
+
+    if isinstance(query, (exp.Select, exp.Table, exp.Subquery)):
+        yield from visit(query)
+
+
+def scope_inputs(scope):
+    """Return SELECT bindings and all row inputs, keyed by reference identity."""
+    # SQLGlot deliberately excludes SEMI/ANTI right inputs from
+    # selected_sources. They still control row membership. Repeated
+    # aliases on separate SEMI/ANTI joins must retain distinct bindings.
+    hidden = {key for join, _, right in _join_steps(scope.expression)
+              if join.is_semi_or_anti_join for key in right}
+    if not hidden and not isinstance(scope.expression, exp.Table):
+        selected = scope.selected_sources
+        inputs = {id(node): (name, node, source) for name, (node, source) in selected.items()}
+    else:
+        selected, inputs = {}, {}
+        refs = list(scope.references)
+        if isinstance(scope.expression, exp.Table):
+            # SQLGlot omits the leftmost table of an aliased JOIN group
+            # from references when that same table is the scope root.
+            refs.insert(0, (scope.expression.alias_or_name, scope.expression))
+        children = {id(s.expression): s for s in (*scope.derived_table_scopes, *scope.udtf_scopes)}
+        for name, node in refs:
+            child = children.get(id(node))
+            if child is not None:
+                source = child
+            elif isinstance(node, exp.Table):
+                source = scope.cte_sources.get(node.name, node) if not node.db else node
+            else:
+                raise OptimizeError("Unresolved JOIN input")
+            inputs[id(node)] = (name, node, source)
+            if id(node) not in hidden:
+                if name in selected:
+                    raise OptimizeError("Duplicate JOIN alias")
+                selected[name] = (node, source)
+        if not hidden.issubset(inputs):
+            raise OptimizeError("Missing SEMI/ANTI input")
+    return selected, inputs
+
+
+def join_bindings(scope, inputs):
+    """Pair each JOIN with the operand references visible to its predicate."""
+    for join, left, right in _join_steps(scope.expression):
+        visible = {}
+        for ref in (*left, *right):
+            if ref not in inputs or _name(inputs[ref][0]) in visible:
+                visible = {}
+                break
+            alias, node, source = inputs[ref]
+            visible[_name(alias)] = (node, source)
+        yield join, visible
+
+
 class _Walker:
     def __init__(self, source, column, schemas, exact_temp_names=(), udf_fields=(), *, spark=False):
         self.target, self.column = _name(source), _name(column)
         self.schemas, self.schema_spellings = {}, {}
         self.input_orders = {}
+        self.slot_layouts = {}
         schema_counts = Counter(_name(key) for key in (schemas or {})) if spark else {}
         for table, spec in (schemas or {}).items():
             columns = spec.get("columns") if isinstance(spec, Mapping) else spec
@@ -315,6 +405,7 @@ class _Walker:
         self.rows_seen, self.values_seen, self.slots_seen, self.binding = set(), set(), set(), set()
         self.found = False
         self.selected, self.uncertain_scopes = {}, set()
+        self.row_inputs, self.join_context = {}, {}
         self.direct_result_scopes = set()
         # Diagnostic-only state. Never wrap the existing evidence: Hive's
         # member lookup and reparse checks need the original anchor and tags.
@@ -379,14 +470,15 @@ class _Walker:
             for scope in scopes:
                 self.scopes[id(scope.expression)] = scope
                 try:
-                    selected = scope.selected_sources
+                    selected, inputs = scope_inputs(scope)
                 except OptimizeError:
                     # Duplicate relation aliases cannot bind a column safely.
                     # Defer the gap until this scope affects an actual result.
                     self.uncertain_scopes.add(id(scope))
                     continue
                 self.selected[id(scope)] = selected
-                for _, source in selected.values():
+                self.row_inputs[id(scope)] = inputs
+                for _, _, source in inputs.values():
                     if not isinstance(source, exp.Table):
                         continue
                     name = _table(source)
@@ -418,9 +510,24 @@ class _Walker:
     def sources(self, scope):
         if id(scope) in self.uncertain_scopes:
             return {}
-        relations = dict(scope.lateral_sources)
-        relations.update({k: s for k, (_, s) in self.selected[id(scope)].items()})
-        return {_name(alias): self._linked_source(source) for alias, source in relations.items()}
+        if id(scope) in self.join_context:
+            return self.join_context[id(scope)]
+        relations = {_name(k): self._linked_source(s) for k, s in scope.lateral_sources.items()}
+        relations.update({_name(k): self._reference_source(node, s)
+                          for k, (node, s) in self.selected[id(scope)].items()})
+        return relations
+
+    def _reference_source(self, node, source):
+        source = self._linked_source(source)
+        if isinstance(source, Scope) and isinstance(node, exp.Table) and node.alias_column_names:
+            return _AliasReference(source, tuple(node.alias_column_names))
+        return source
+
+    def row_sources(self, scope):
+        for source in scope.lateral_sources.values():
+            yield self._linked_source(source)
+        for _, _, source in self.row_inputs.get(id(scope), {}).values():
+            yield self._linked_source(source)
 
     def _linked_source(self, source):
         version = self._view_version(source)
@@ -448,6 +555,8 @@ class _Walker:
         return [s for k, s in self.sources(scope).items() if not qualifier or k == qualifier]
 
     def can_bind(self, relation, name):
+        if isinstance(relation, _AliasReference):
+            return name in self.names(relation)
         capture = self.captured_at.get(id(relation))
         if capture is not None and capture != self.view_clock:
             with self._at_view_time(capture):
@@ -466,6 +575,10 @@ class _Walker:
             return None
         self.binding.add(key)
         try:
+            if isinstance(relation.expression, exp.Table) and not relation.outer_columns:
+                # An aliased JOIN group exports the visible input slots.
+                choices = [self.can_bind(r, name) for r in self.sources(relation).values()]
+                return True if True in choices else None if None in choices else False
             names = self.names(relation)
             if name in names:
                 return True
@@ -509,10 +622,13 @@ class _Walker:
             scope, node = relation, choices[0]
         return False
 
-    def _physical_alias_slot(self, relation, slot):
+    def _physical_order(self, relation):
         if DYNAMIC_NAMESPACE in relation.meta or not all(simple_name(p.name) for p in relation.parts):
             return None
-        order = self.input_orders.get(".".join(part.name for part in relation.parts))
+        return self.input_orders.get(".".join(part.name for part in relation.parts))
+
+    def _physical_alias_slot(self, relation, slot):
+        order = self._physical_order(relation)
         aliases = relation.alias_column_names
         if not order or len(aliases) != len(order) or not all(simple_name(a) for a in aliases):
             return None
@@ -521,8 +637,18 @@ class _Walker:
             return None
         return order[folded.index(slot)]
 
+    def _excluded_input(self, relation, exclusions):
+        if not isinstance(relation, exp.Table):
+            return False
+        if relation.alias_column_names:
+            return any(self._physical_alias_slot(relation, name) == self.column for name in exclusions)
+        return self.column in exclusions
+
     def relation(self, relation, slot, path, mode, evidence, reason):
-        if isinstance(relation, Scope):
+        if isinstance(relation, _AliasReference):
+            self.select(relation.source, slot, path, mode, evidence, reason,
+                        reference_columns=relation.outer_columns)
+        elif isinstance(relation, Scope):
             self.select(relation, slot, path, mode, evidence, reason)
         elif self._note_conditional_view(relation):
             return
@@ -577,14 +703,60 @@ class _Walker:
                 return False
         return True
 
-    def select(self, scope, slot=None, path=(), mode="read", evidence=None, reason="final_projection"):
+    def _slot_layout(self, scope):
+        """Cumulative output widths, without materializing repeated nested stars."""
+        key = id(scope), self.view_clock
+        if key in self.slot_layouts:
+            return self.slot_layouts[key]
+        self.slot_layouts[key] = None  # recursive references have no proven width here
+        if not isinstance(scope.expression, exp.Select) or id(scope) in self.uncertain_scopes:
+            return None
+        layout, end = [], 0
+        for out in _output_slots(scope.expression):
+            p = out.projection
+            relation = order = None
+            if p.is_star:
+                star = p.this if isinstance(p, exp.Column) else p
+                candidates = self.star_sources(scope, p)
+                # A bare join star can merge/reorder USING columns. Modified
+                # stars also need a separate proof of the exported order.
+                if len(candidates) != 1 or any(star.args.values()):
+                    return None
+                relation = candidates[0]
+                if isinstance(relation, exp.Table):
+                    order = self._physical_order(relation)
+                    if not order:
+                        return None
+                    aliases = relation.alias_column_names
+                    if aliases:
+                        if len(aliases) != len(order):
+                            return None
+                        order = tuple(_name(name) for name in aliases)
+                    end += len(order)
+                elif relation.outer_columns:
+                    end += len(relation.outer_columns)
+                else:
+                    nested = self._slot_layout(relation)
+                    if not nested:
+                        return None
+                    end += nested[-1][0]
+            else:
+                if out.name is None or (_is_projected_generator(p) and out.generator_index is None):
+                    return None
+                end += 1
+            layout.append((end, out, relation, order))
+        self.slot_layouts[key] = layout
+        return layout
+
+    def select(self, scope, slot=None, path=(), mode="read", evidence=None, reason="final_projection",
+               *, reference_columns=()):
         capture = self.captured_at.get(id(scope))
         if capture is not None and capture != self.view_clock:
             with self._at_view_time(capture):
-                return self.select(scope, slot, path, mode, evidence, reason)
+                return self.select(scope, slot, path, mode, evidence, reason, reference_columns=reference_columns)
         if mode == _ROOT_NULL_TEST and (slot is None or path or not isinstance(scope.expression, exp.Select)):
             mode = "read"
-        key = id(scope), slot, path, mode, reason, _hive_lookup_selectors(evidence), self.view_clock
+        key = id(scope), slot, path, mode, reason, _hive_lookup_selectors(evidence), self.view_clock, reference_columns
         if key in self.slots_seen:
             return
         self.slots_seen.add(key)
@@ -593,6 +765,18 @@ class _Walker:
         if id(scope) in self.uncertain_scopes:
             return
         branches = self.branches(scope)
+        # Resolve the consumer's names to producer ordinals before looking
+        # through '*'. A name may coincide with a different input slot.
+        aliases = reference_columns or scope.outer_columns
+        if slot is not None and aliases and (isinstance(query, exp.Select) or reference_columns):
+            names = [_name(a) for a in aliases]
+            if (len(set(names)) != len(names) or (isinstance(slot, str) and slot not in names)
+                    or (scope.outer_columns and len(scope.outer_columns) != len(names))
+                    or (branches and len(self.names(scope)) != len(names))):
+                self.select(scope, None, path, "gap", evidence, "unbound_output_slot")
+                return
+            if isinstance(slot, str):
+                slot = names.index(slot)
         if branches:
             if isinstance(slot, str):
                 names = self.names(scope)
@@ -620,19 +804,48 @@ class _Walker:
                 if slot in (None, n, names[n] if n < len(names) else None):
                     self._json_tuple_slot(call, n, keys[n], scope, path, mode, evidence, reason)
             return
+        if isinstance(query, exp.Table):
+            # An aliased parenthesized group has a table-rooted Scope and
+            # no SELECT list. Keep its implicit projection separate from ON.
+            visible = list(self.sources(scope).values())
+            if slot is not None and (scope.outer_columns or isinstance(slot, int)):
+                slot, mode, reason = None, "gap", "unbound_output_slot"
+            if slot is not None:
+                visible = [r for r in visible if self.can_bind(r, slot) is not False]
+                if len(visible) > 1:
+                    mode, reason = "gap", "ambiguous_relation_scope"
+            for relation in visible:
+                self.relation(relation, slot, path, mode, evidence or query, reason)
+            return
         if not isinstance(query, exp.Select):
             return
-        outputs = list(_output_slots(query))
-        renamed_generator = scope.outer_columns and any(_is_projected_generator(out.projection) for out in outputs)
-        unbound_rename = renamed_generator and (
-            len(outputs) != len(scope.outer_columns) or any(out.name is None for out in outputs)
-        )
-        unbound_ordinal = isinstance(slot, int) and (
-            not 0 <= slot < len(outputs) or any(out.name is None for out in outputs[:slot + 1])
-        )
-        if slot is not None and (unbound_rename or unbound_ordinal):
-            self.select(scope, None, path, "gap", evidence, "unbound_output_slot")
+        if isinstance(slot, int):
+            layout = self._slot_layout(scope)
+            if not layout and not aliases:
+                # ORDER/GROUP BY n can use a fixed prefix even when a later
+                # star has no known width.
+                for i, out in enumerate(_output_slots(query)):
+                    if out.name is None or (_is_projected_generator(out.projection) and out.generator_index is None):
+                        break
+                    if i == slot:
+                        if not out.position_only:
+                            self._projected_value(out, scope, path, mode, evidence, reason)
+                        return
+            if not layout or not 0 <= slot < layout[-1][0] or (aliases and len(aliases) != layout[-1][0]):
+                self.select(scope, None, path, "gap", evidence, "unbound_output_slot")
+                return
+            start = 0
+            for end, out, relation, order in layout:
+                if slot < end:
+                    if relation is not None:
+                        member = order[slot - start] if order else slot - start
+                        self.relation(relation, member, path, mode, evidence or out.projection, reason)
+                    elif not out.position_only:
+                        self._projected_value(out, scope, path, mode, evidence, reason)
+                    break
+                start = end
             return
+        outputs = list(_output_slots(query))
         explicit = {n for n, name in enumerate(self.names(scope)) if slot is not None and slot == name}
         for n, out in enumerate(outputs):
             if out.position_only:
@@ -640,23 +853,20 @@ class _Walker:
                 continue
             p = out.projection
             if p.is_star:
-                if isinstance(slot, int):
-                    continue
                 star = p.this if isinstance(p, exp.Column) else p
                 exclusions = {
                     _name(node.name) for node in star.args.get("except_") or []
                     if isinstance(node, exp.Column) and not node.table and not node.is_star
                 }
                 for relation in self.star_sources(scope, p):
-                    if slot in exclusions or (slot is None and isinstance(relation, exp.Table)
-                                              and self.column in exclusions):
+                    if slot in exclusions or (slot is None and self._excluded_input(relation, exclusions)):
                         continue
                     binding = True if slot is None else self.can_bind(relation, slot)
                     if binding is False or (explicit and binding is not True):
                         continue
                     self.relation(relation, slot, path, "gap" if explicit or any(star.args.values()) else mode,
                                   evidence or p, reason)
-            elif slot is None or slot == n or n in explicit:
+            elif slot is None or n in explicit:
                 self._projected_value(out, scope, path, mode, evidence, reason)
             elif isinstance(slot, str) and out.name is None:
                 self.value(p, scope, path, "opaque", evidence, reason)
@@ -761,7 +971,7 @@ class _Walker:
             while stack:
                 relation = stack.pop()
                 if relation is scope.expression:
-                    return [self._linked_source(source) for node, source
+                    return [self._reference_source(node, source) for node, source
                             in self.selected[id(owner)].values() if id(node) in seen], True
                 seen.add(id(relation))
                 children = []
@@ -1036,7 +1246,7 @@ class _Walker:
         if isinstance(query, exp.UDTF):
             self.value(query, scope, (), "opaque", None, "table_generator_row_control")
             return
-        for relation in self.sources(scope).values():
+        for relation in self.row_sources(scope):
             if isinstance(relation, Scope):
                 self.rows(relation, mode)
             elif self._note_conditional_view(relation):
@@ -1112,14 +1322,27 @@ class _Walker:
                             self.select(scope, mode="gap", reason=reason)
                 self.value(item, scope, (), mode, None, reason,
                            alias_first=clause in {"group", "having", "qualify", "order", "sort", "cluster", "distribute"})
-        for join in query.args.get("joins") or []:
+        for join, bindings in join_bindings(scope, self.row_inputs[id(scope)]):
+            if not bindings:
+                self.note((), join, "ambiguous_relation_scope", True)
+                continue
+            visible = {name: self._reference_source(node, src) for name, (node, src) in bindings.items()}
+            self._join_controls(join, scope, mode, visible)
+
+    def _join_controls(self, join, scope, mode, visible):
+        # Only this join can see its own SEMI/ANTI RHS. Later inputs must
+        # not capture an unqualified name or participate in USING/NATURAL.
+        self.join_context[id(scope)] = visible
+        try:
             self.value(join.args.get("on"), scope, (), mode, None, "join_control")
             for key in join.args.get("using") or []:
-                for relation in self.sources(scope).values():
+                for relation in visible.values():
                     self.relation(relation, _name(key.name), (), mode, key, "join_control")
             if str(join.args.get("method") or "").upper() == "NATURAL":
-                for relation in self.sources(scope).values():
+                for relation in visible.values():
                     self.relation(relation, None, (), "gap", join, "unsupported_natural_join")
+        finally:
+            del self.join_context[id(scope)]
 
     def extract(self, value, field, scope, path, mode, evidence, reason, alias_first=False,
                 key_literal=False, json_text_result=False, hive_member_lookup=False, native_path_gap=None):
@@ -1210,19 +1433,42 @@ class _Walker:
             self.select(branch, slot, (), mode, evidence or node, reason)
         return True
 
-    def _final_named_struct_values(self, node, scope, path, mode, reason):
+    def _final_struct_output(self, node, scope, path, mode, reason):
         if (path or mode != "read" or reason != "final_projection"
-                or id(scope) not in self.direct_result_scopes
-                or not node.meta.get("pruning_fixed_named_json")):
-            return ()
+                or id(scope) not in self.direct_result_scopes):
+            return False
         # Empty path alone also occurs inside opaque, truncating, and other
         # consumers. Only a direct final projection observes this whole JSON.
         projection = node
         while isinstance(projection.parent, (exp.Alias, exp.Paren)):
             projection = projection.parent
-        if projection.parent is not scope.expression or projection.arg_key != "expressions":
-            return ()
-        return tuple(field.expression for field in node.this.expressions)
+        return projection.parent is scope.expression and projection.arg_key == "expressions"
+
+    def _star_value(self, node, scope, path, mode, reason):
+        """An argument star expands a relation. COUNT(*) only counts rows."""
+        star = node.this if isinstance(node, exp.Column) else node
+        parent = node.parent
+        if (type(parent) is exp.Count and type(node) is exp.Star and parent.this is node
+                and not parent.expressions and not any(star.args.values())):
+            return
+        complete = (not path and not any(star.args.values()) and
+                    (parent.meta.get("pruning_struct_star") or
+                     (type(parent) is exp.Distinct and type(parent.parent) is exp.Count)))
+        relations = self.star_sources(scope, node)
+        if not relations:
+            # A struct qualifier can itself denote a column rather than a
+            # relation. No resolved expansion means no proof of absence.
+            self.note((), node, "opaque_star_argument", True)
+            return
+        exclusions = {_name(col.name) for col in star.args.get("except_") or ()
+                      if isinstance(col, exp.Column) and not col.table and not col.is_star}
+        for relation in relations:
+            if self._excluded_input(relation, exclusions):
+                continue
+            if complete and mode in ("read", _READ_WITHOUT_TEXT_PROOF):
+                self.relation(relation, None, (), mode, node, reason)
+            else:
+                self.relation(relation, None, (), "gap", node, "opaque_star_argument")
 
     @staticmethod
     def _observable_struct_value(node):
@@ -1261,6 +1507,8 @@ class _Walker:
         self.values_seen.add(key)
         if isinstance(node, (exp.Alias, exp.Paren)):
             self.value(node.this, scope, path, mode, evidence, reason, alias_first, guards, infer_guards)
+        elif isinstance(node, (exp.Column, exp.Star)) and node.is_star:
+            self._star_value(node, scope, path, mode, reason)
         elif isinstance(node, exp.Column):
             if path or not self._guarded_column(node, scope, mode, evidence, reason, guards):
                 self.col(node, scope, path, mode, evidence, reason, alias_first)
@@ -1295,10 +1543,13 @@ class _Walker:
             # SQL serialization can validate, normalize, omit, and reorder
             # fields. Do not push an output path through as an input path or
             # turn uncertainty into a whole-subtree definite read.
-            values = (self._final_named_struct_values(node, scope, path, mode, reason)
-                      if isinstance(node, exp.JSONFormat) else ())
-            if values:
-                for value in values:
+            final = (isinstance(node, exp.JSONFormat) and
+                     self._final_struct_output(node, scope, path, mode, reason))
+            if final and node.meta.get("pruning_struct_star_json"):
+                self.value(node.this, scope, (), mode, evidence, reason, alias_first)
+            elif final and node.meta.get("pruning_fixed_named_json"):
+                for field in node.this.expressions:
+                    value = field.expression
                     if self._observable_struct_value(value):
                         self.value(value, scope, (), mode, evidence, reason, alias_first)
                     else:
@@ -1553,7 +1804,7 @@ def _collect_result_demands(statements, source, column, source_schemas, selected
         physical = {
             _table(relation)
             for root in roots for scope in root.traverse()
-            for relation in walk.sources(scope).values()
+            for relation in walk.row_sources(scope)
             if isinstance(relation, exp.Table)
             and _table(relation).rsplit(".", 1)[-1] == walk.target
         }
